@@ -50,7 +50,8 @@ void FDisplayXRCameraVisualizer::DrawVisualization(const UActorComponent* Compon
 	}
 
 	const bool bParallel = Rig->InvConvergenceDistance <= KINDA_SMALL_NUMBER;
-	// InvConvergenceDistance is 1/m (metersToVirtual = 1); UE world units are cm.
+	// InvConvergenceDistance is 1/m (metersToVirtual scales only the eye, never the
+	// convergence plane); UE world units are cm.
 	const float Distance = bParallel ? ParallelPreviewDistanceCm : 100.0f / Rig->InvConvergenceDistance;
 
 	// FieldOfView is UE's horizontal angle; the vertical follows the camera's

@@ -96,7 +96,7 @@ then the eyes' convention is re-derived:
 | Rig | Camera means | Joint in rig space (metres) |
 |---|---|---|
 | `UDisplayXRDisplay` (display-centric) | the virtual display plane | `m2v * joint_plane`, `m2v = virtualDisplayHeight / canvasHeight` |
-| `UDisplayXRCamera` (camera-centric) | the nominal viewer | `joint_plane - (0, 0, nominalZ)` (the session passes `metersToVirtual = 1`) |
+| `UDisplayXRCamera` (camera-centric) | the nominal viewer | `m2v * (joint_plane - (0, 0, nominalZ))`, with the `metersToVirtual` the session passes: 1, or `1 / (InvConvergenceDistance * nominalZ)` with `bScaleDepthWithConvergence` |
 
 This ignores where the canvas sits on the display, so it is right only for a
 canvas centred on it (a fullscreen game). On a runtime that maps

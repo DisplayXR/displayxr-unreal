@@ -43,6 +43,13 @@ The stereo mode depends on which component is on the rig:
 
 Both modes require `Use Pawn Control Rotation = true` on the camera for mouse rotation to work.
 
+### Camera-centric depth and the convergence distance
+
+The camera rig's depth gain is `f = metersToVirtual × InvConvergenceDistance × N`, where `N` is the display's nominal viewing distance ([`XR_DXR_view_rig` §3](https://github.com/DisplayXR/displayxr-runtime/blob/main/docs/specs/extensions/XR_DXR_view_rig.md#3-camera-rig-gain-meterstovirtual-convergencediopters-and-verticalfov-2422)). Disparity and head-motion parallax are both multiplied by `f`, and `f = 1` matches the physical display.
+
+- **`bScaleDepthWithConvergence` off (default):** `metersToVirtual = 1`, so `f = InvConvergenceDistance × N`. Depth fades as the convergence plane moves away: about 0.6 at 1 m and 0.06 at 10 m on a display viewed from 0.6 m.
+- **On:** `metersToVirtual = 1 / (InvConvergenceDistance × N)`, so `f = 1` at any convergence distance. The nominal eye then sits `metersToVirtual ×` its height above the canvas centre, so at a far convergence the view looks down at the true viewing angle. To keep the nominal eye on the camera axis instead, use `DisplayXRDisplay`.
+
 ## Minimal Example (no custom component)
 
 If you don't add a `DisplayXRDisplay` or `DisplayXRCamera` component, the plugin uses default tunables (display-centric, all factors = 1.0). This is sufficient for basic testing:

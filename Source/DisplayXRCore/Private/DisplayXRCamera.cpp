@@ -79,6 +79,7 @@ void UDisplayXRCamera::BuildTunables(FDisplayXRTunables& T)
 	T.IpdFactor = IpdFactor;
 	T.ParallaxFactor = ParallaxFactor;
 	T.InvConvergenceDistance = InvConvergenceDistance;
+	T.bScaleDepthWithConvergence = bScaleDepthWithConvergence;
 	// The rig's owner need not be a pawn (view target may be any actor); the
 	// aspect-ratio axis constraint belongs to the local player that renders.
 	const UWorld* World = GetWorld();
