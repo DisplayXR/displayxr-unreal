@@ -35,6 +35,20 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "DisplayXR|Camera", meta = (UIMin = "0.0", UIMax = "10.0"))
 	float InvConvergenceDistance = 1.0f;
 
+	/**
+	 * Keep depth constant as the convergence distance changes. On: the rig sends
+	 * metersToVirtual = 1 / (InvConvergenceDistance * nominal viewer distance), so
+	 * the camera rig's gain is 1 (the depth and head-motion parallax of the
+	 * physical display) at any convergence distance. Off (default): metres stay
+	 * metres, and depth fades as the convergence plane moves away (about 10x less
+	 * at 10 m than at 1 m). No effect at infinite convergence (0).
+	 * Even with this on, the nominal eye sits metersToVirtual x its height above
+	 * the canvas centre, so a far convergence looks down at the true viewing angle.
+	 * See XR_DXR_view_rig section 3.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "DisplayXR|Camera")
+	bool bScaleDepthWithConvergence = false;
+
 	virtual void BuildTunables(FDisplayXRTunables& OutTunables) override;
 
 private:

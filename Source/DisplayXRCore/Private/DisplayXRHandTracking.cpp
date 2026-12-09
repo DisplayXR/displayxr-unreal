@@ -159,8 +159,12 @@ void FDisplayXRHandTracking::RefreshCache() const
 		? Raw.CanvasHeightMeters
 		: (DI.DisplayHeightMeters > 0.0f ? DI.DisplayHeightMeters : Vdh);
 	const float NominalZ = DI.bIsValid ? (float)DI.NominalViewerPosition.Z : 0.5f;
+	// Same metersToVirtual the session submits on the camera rig (1 unless depth
+	// scaling is on); only the pre-spec-4 display-plane path reads it.
+	const float CameraM2v = dxr_pose::CameraRigMetersToVirtual(T.bScaleDepthWithConvergence,
+		T.InvConvergenceDistance, DI.bIsValid ? (float)DI.NominalViewerPosition.Z : 0.0f);
 	const dxr_pose::HandRigMapping Mapping =
-		dxr_pose::HandRigMappingFor(bRigFrame, T.bCameraCentric, Vdh, CanvasH, NominalZ);
+		dxr_pose::HandRigMappingFor(bRigFrame, T.bCameraCentric, Vdh, CanvasH, NominalZ, CameraM2v);
 	const float Scale = Mapping.scale;
 	const XrVector3f Offset = {0.0f, 0.0f, Mapping.offsetZ};
 

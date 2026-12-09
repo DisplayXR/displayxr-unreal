@@ -212,6 +212,28 @@ int main()
 		Check(Near(legacy.scale, m2v, 1e-4) && Near(legacy.offsetZ, 0.0), "fallback display rig: m2v = vdh / canvasH");
 		const HandRigMapping legacyCam = HandRigMappingFor(false, true, vdh, canvasH, 0.6f);
 		Check(Near(legacyCam.scale, 1.0) && Near(legacyCam.offsetZ, -0.6), "fallback camera rig: -nominalZ, unscaled");
+		const HandRigMapping legacyCamScaled = HandRigMappingFor(false, true, vdh, canvasH, 0.6f, 5.0f);
+		Check(Near(legacyCamScaled.scale, 5.0) && Near(legacyCamScaled.offsetZ, -0.6),
+		      "fallback camera rig: -nominalZ, then x the submitted metersToVirtual");
+		Check(Near(HandRigMappingFor(true, true, vdh, canvasH, 0.6f, 5.0f).scale, 1.0),
+		      "rig-frame joints stay identity whatever metersToVirtual is");
+	}
+
+	// 7b. Camera-rig metersToVirtual (XR_DXR_view_rig section 3, #90): with depth
+	//     scaling on, the gain f = m2v * invd * N is 1 at every convergence.
+	{
+		const float n = 0.6f;
+		Check(Near(CameraRigMetersToVirtual(false, 0.1f, n), 1.0), "depth scaling off: metersToVirtual = 1");
+		Check(Near(CameraRigMetersToVirtual(true, 0.0f, n), 1.0), "infinite convergence: metersToVirtual = 1");
+		Check(Near(CameraRigMetersToVirtual(true, 0.5f, 0.0f), 1.0), "unknown nominal distance: metersToVirtual = 1");
+		const float convs[] = {0.05f, 0.1f, 0.5f, 1.0f, 1.0f / n, 4.0f};
+		for (float invd : convs)
+		{
+			const float m2v = CameraRigMetersToVirtual(true, invd, n);
+			Check(Near(m2v * invd * n, 1.0, 1e-5), "depth scaling on: gain f = m2v * invd * N is 1");
+		}
+		Check(Near(CameraRigMetersToVirtual(true, 0.1f, n) / CameraRigMetersToVirtual(true, 1.0f, n), 10.0, 1e-4),
+		      "10x farther convergence: 10x the eye scale");
 	}
 
 	// 8. The spec-version gate for rig-scoped joints. Runtime v2.0.0 advertised

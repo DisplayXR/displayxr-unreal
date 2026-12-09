@@ -1222,10 +1222,12 @@ void FDisplayXRSession::LocateViews()
 			CameraRig.parallaxFactor = T.ParallaxFactor;
 			CameraRig.convergenceDiopters = T.InvConvergenceDistance;
 			CameraRig.verticalFov = T.FovOverride > 0.0f ? T.FovOverride : 0.6283185307f; // ~36 deg
-			// 1.0: the runtime returns the eye in metres, which
-			// OpenXRPositionToUE then converts to UE centimetres — the same
-			// metres->cm step the old Kooima path applied to eye_display.
-			CameraRig.metersToVirtual = 1.0f;
+			// The runtime returns the eye in metres x metersToVirtual, which
+			// OpenXRPositionToUE then converts to UE centimetres. 1.0 by default;
+			// with bScaleDepthWithConvergence, 1 / (convergence x nominal distance)
+			// so the rig's gain stays 1 at any convergence (XR_DXR_view_rig 3, #90).
+			CameraRig.metersToVirtual = dxr_pose::CameraRigMetersToVirtual(T.bScaleDepthWithConvergence,
+				T.InvConvergenceDistance, DisplayInfo.bIsValid ? (float)DisplayInfo.NominalViewerPosition.Z : 0.0f);
 			LocateInfo.next = &CameraRig;
 		}
 		else
@@ -1342,7 +1344,7 @@ void FDisplayXRSession::LocateViews()
 			{
 				UE_LOG(LogDisplayXRSession, Log,
 					TEXT("  RIG=camera sceneEnabled=%d pose.pos=(%.3f,%.3f,%.3f) pose.quat=(%.3f,%.3f,%.3f,%.3f) "
-					     "ipd=%.3f par=%.3f convDpt=%.4f vfov=%.4f m2v=%.1f"),
+					     "ipd=%.3f par=%.3f convDpt=%.4f vfov=%.4f m2v=%.3f"),
 					bSceneEnabled ? 1 : 0,
 					CameraRig.pose.position.x, CameraRig.pose.position.y, CameraRig.pose.position.z,
 					CameraRig.pose.orientation.x, CameraRig.pose.orientation.y,

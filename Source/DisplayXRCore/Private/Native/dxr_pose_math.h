@@ -107,6 +107,32 @@ inline bool RuntimeLocatesRigScopedHandJoints(uint32_t viewRigExtensionVersion)
 
 /** What the plugin still applies to a located joint (in metres, OpenXR axes)
  *  before the OpenXR -> UE conversion: p_rig = scale * (p + (0, 0, offsetZ)). */
+/**
+ * XrCameraRigDXR::metersToVirtual for the camera rig (XR_DXR_view_rig section 3).
+ *
+ * The camera rig's gain is f = metersToVirtual * convergenceDiopters * N (N =
+ * nominal viewer distance, metres); head-motion parallax and disparity are both
+ * multiplied by f, and f = 1 is angle-true. With metersToVirtual fixed at 1, f
+ * falls as 1/convergence and depth fades as the convergence plane moves away
+ * (DisplayXR/displayxr-unreal#90).
+ *
+ *  - scaleDepthWithConvergence false: 1 (metres stay metres; the old behaviour).
+ *  - true: 1 / (convergenceDiopters * N), so f = 1 at any convergence. Infinite
+ *    convergence (0 diopters) or an unknown N has no such scale: 1.
+ *
+ * Deliberately NOT the framing scale 2 tan(vFov/2) / (convergenceDiopters *
+ * canvasHeight): the spec warns that it gives f = tan(vFov/2) / tan(canvas
+ * vFov/2), several times too much depth for a wide camera on a small canvas.
+ */
+inline float CameraRigMetersToVirtual(bool scaleDepthWithConvergence, float convergenceDiopters, float nominalZ)
+{
+	if (!scaleDepthWithConvergence || !(convergenceDiopters > 1.0e-4f) || !(nominalZ > 0.0f))
+	{
+		return 1.0f;
+	}
+	return 1.0f / (convergenceDiopters * nominalZ);
+}
+
 struct HandRigMapping
 {
 	float scale;
@@ -123,12 +149,13 @@ struct HandRigMapping
  *    resolved and the plugin does not know.
  *  - otherwise (runtime older than spec 4): the joint is display-plane
  *    relative and the plugin re-derives the eyes' mapping. Display rig:
- *    m2v = vdh / canvasHeight. Camera rig: the session submits
- *    metersToVirtual = 1, so only the nominal-viewer shift. Correct only for a
- *    canvas centred on the display.
+ *    m2v = vdh / canvasHeight. Camera rig: the nominal-viewer shift, then x the
+ *    metersToVirtual the session submits (CameraRigMetersToVirtual; 1 unless
+ *    UDisplayXRCamera::bScaleDepthWithConvergence is on), as the runtime scales
+ *    the eye. Correct only for a canvas centred on the display.
  */
 inline HandRigMapping HandRigMappingFor(bool jointsInRigFrame, bool cameraCentric, float virtualDisplayHeight,
-                                        float canvasHeight, float nominalZ)
+                                        float canvasHeight, float nominalZ, float cameraMetersToVirtual = 1.0f)
 {
 	if (jointsInRigFrame)
 	{
@@ -136,7 +163,7 @@ inline HandRigMapping HandRigMappingFor(bool jointsInRigFrame, bool cameraCentri
 	}
 	if (cameraCentric)
 	{
-		return HandRigMapping{1.0f, -nominalZ};
+		return HandRigMapping{cameraMetersToVirtual > 0.0f ? cameraMetersToVirtual : 1.0f, -nominalZ};
 	}
 	return HandRigMapping{canvasHeight > 0.0f ? virtualDisplayHeight / canvasHeight : 1.0f, 0.0f};
 }
