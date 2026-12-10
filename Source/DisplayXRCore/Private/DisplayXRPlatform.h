@@ -33,6 +33,12 @@ struct FDisplayXRPlatform
 		return FDisplayXRDisplayInfo();
 	}
 
+	static FDisplayXRDesktopPlacement GetDesktopPlacement()
+	{
+		if (auto* S = FDisplayXRCoreModule::GetSession()) return S->GetDesktopPlacement();
+		return FDisplayXRDesktopPlacement();
+	}
+
 	static void GetEyePositions(FVector& OutLeft, FVector& OutRight, bool& bOutTracked)
 	{
 		if (auto* S = FDisplayXRCoreModule::GetSession()) { S->GetEyePositions(OutLeft, OutRight, bOutTracked); return; }

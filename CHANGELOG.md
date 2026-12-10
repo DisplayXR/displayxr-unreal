@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Added
 - **Camera-centric rig: depth can stay constant as the convergence distance changes (#90).** New `UDisplayXRCamera::bScaleDepthWithConvergence` (off by default, so existing levels keep their look). The camera rig's depth gain is `metersToVirtual × InvConvergenceDistance × N` (`XR_DXR_view_rig` §3, N = nominal viewing distance). The plug-in always sent `metersToVirtual = 1`, so depth and head-motion parallax faded as the convergence plane moved away: about 10× less at 10 m than at 1 m. With the option on, it sends `1 / (InvConvergenceDistance × N)`, giving the physical display's depth at any convergence distance. The nominal eye then sits `metersToVirtual ×` its height above the camera, so a far convergence looks down at the true viewing angle. Hand joints on a pre-spec-4 runtime follow the same scale. Rig-frame joints and controllers are unaffected, because the runtime maps them through the glass at finite convergence. Docs: `Docs/DisplayXR/DisplayRigSetup.md`.
 
+### Fixed
+- **A packaged game opens on the 3D display, not on the primary monitor (#93).** The plug-in now reads where the panel sits on the desktop (`XrDisplayDesktopInfoDXR`, `XR_DXR_display_info` v18, with the v16 origin as a fallback) and fills `GetHMDMonitorInfo`, which UE uses to place fullscreen and windowed-fullscreen game windows. A windowed game is moved onto the panel once at start and centred there after Windows applies the panel's DPI scale. Skipped when `-WinX`/`-WinY` is given, when the runtime did not confirm a 3D panel (for example sim_display), when the panel is the primary monitor, and in the editor. Turn it off with `r.DisplayXR.OpenOnDisplay 0`.
+
 ## [0.12.1] - 2026-11-23
 
 ### Fixed

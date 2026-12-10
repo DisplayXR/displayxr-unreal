@@ -87,6 +87,7 @@ public:
 		const EControllerHand Hand, FXRHandTrackingState& HandTrackingState) override;
 	virtual void ResetOrientationAndPosition(float Yaw) override;
 	virtual void OnBeginPlay(FWorldContext& InWorldContext) override;
+	virtual bool OnStartGameFrame(FWorldContext& WorldContext) override;
 
 	// --- IHeadMountedDisplay ---
 	virtual bool IsHMDConnected() override;
@@ -230,6 +231,17 @@ private:
 	// DisplayXR panel pixel dims when HWND is stale / off-screen / platform-
 	// unavailable, so the plugin still produces a valid content region.
 	void CacheWindowSize() const;
+
+	// --- Open on the 3D display (#93) ---
+
+	// A windowed game opens where Windows puts it (the primary monitor), so it
+	// is moved onto the panel once at start. Fullscreen modes need none of
+	// this: UE sizes them from GetHMDMonitorInfo. Stage 0 = not tried yet,
+	// 1 = moved, waiting for the DPI change to settle before the final fit,
+	// 2 = done (or nothing to do).
+	int32 WindowPlacementStage = 0;
+	int32 WindowPlacementFramesLeft = 0;
+	void PlaceGameWindowOnDisplay();
 
 	// --- 2D UI per eye tile (game path) — see Docs/DisplayXR/UICompositing.md ---
 
