@@ -39,7 +39,13 @@ public:
 	UFUNCTION(BlueprintPure, Category = "DisplayXR")
 	static bool IsEyeTracked();
 
-	/** Request 2D or 3D display mode. Returns true if the request was accepted. */
+	/**
+	 * Request 2D or 3D display mode. Returns true if the request was sent; it
+	 * has not taken effect yet. The runtime answers on the DisplayXR Events
+	 * subsystem: OnDisplayModeChanged when the mode changed, or
+	 * OnDisplayModeRequestDenied when it refused (for example when another app
+	 * or the shell owns the display).
+	 */
 	UFUNCTION(BlueprintCallable, Category = "DisplayXR")
 	static bool RequestDisplayMode(bool bMode3D);
 
