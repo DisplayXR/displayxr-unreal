@@ -23,6 +23,7 @@
 #include "Engine/LocalPlayer.h"
 #include "Engine/Engine.h"
 #include "RenderingThread.h"
+#include "Misc/EngineVersionComparison.h"
 
 #if PLATFORM_WINDOWS
 #include "Windows/AllowWindowsPlatformTypes.h"
@@ -39,6 +40,16 @@
 #endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogDisplayXRCore, Log, All);
+
+// UE 5.8 turned FCoreDelegates::OnPostEngineInit into an accessor (#92).
+static FSimpleMulticastDelegate& PostEngineInitDelegate()
+{
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+	return FCoreDelegates::OnPostEngineInit;
+#else
+	return FCoreDelegates::GetOnPostEngineInit();
+#endif
+}
 
 #if PLATFORM_WINDOWS
 #include "Windows/AllowWindowsPlatformTypes.h"
@@ -282,7 +293,7 @@ void FDisplayXRCoreModule::StartupModule()
 	}
 	else
 	{
-		PostEngineInitHandle = FCoreDelegates::OnPostEngineInit.AddRaw(this, &FDisplayXRCoreModule::RegisterDevInputProcessor);
+		PostEngineInitHandle = PostEngineInitDelegate().AddRaw(this, &FDisplayXRCoreModule::RegisterDevInputProcessor);
 	}
 
 	AtlasCaptureCmd = MakeUnique<FAutoConsoleCommand>(
@@ -321,7 +332,7 @@ void FDisplayXRCoreModule::ShutdownModule()
 
 	if (PostEngineInitHandle.IsValid())
 	{
-		FCoreDelegates::OnPostEngineInit.Remove(PostEngineInitHandle);
+		PostEngineInitDelegate().Remove(PostEngineInitHandle);
 		PostEngineInitHandle.Reset();
 	}
 

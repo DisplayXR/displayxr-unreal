@@ -10,6 +10,7 @@
 #include "RHIResources.h"
 #include "Containers/Ticker.h"
 #include "Templates/Atomic.h"
+#include "Misc/EngineVersionComparison.h"
 
 class SViewport;
 class SWindow;
@@ -70,6 +71,10 @@ public:
 
 private:
 	void OnBackBufferReady_RenderThread(SWindow& Window, const FTextureRHIRef& BackBuffer);
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+	// UE 5.8 hands the delegate a viewport provider instead of the back buffer (#92).
+	void OnBackBufferReadyProvider_RenderThread(SWindow& Window, class ISlateViewportProvider& ViewportProvider);
+#endif
 
 	/** M3 live glue, every editor tick while active: immediate position
 	 *  tracking, settle-debounced resize, full restart on window change. */

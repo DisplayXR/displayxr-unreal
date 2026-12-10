@@ -795,7 +795,7 @@ void FDisplayXRCompositor::SignalReleaseFence_RenderThread(FRHICommandListImmedi
 		// No fence (DXR_UE_RELEASE_FENCE=0, see CreateReleaseFence): nothing to
 		// signal or publish. Still kick the frame's work to the GPU, as the
 		// fence path does.
-		RHICmdList.SubmitCommandsHint();
+		RHICmdList.ImmediateFlush(EImmediateFlushType::DispatchToRHIThread);
 		return;
 	}
 
@@ -823,7 +823,7 @@ void FDisplayXRCompositor::SignalReleaseFence_RenderThread(FRHICommandListImmedi
 			GetID3D12DynamicRHI()->RHISignalManualFence(ExecutingCmdList, Fence, Value);
 			Fence->Release();
 		});
-	RHICmdList.SubmitCommandsHint();
+	RHICmdList.ImmediateFlush(EImmediateFlushType::DispatchToRHIThread);
 
 	// No RuntimeQueue->Wait here, on purpose. A plug-in-side wait feeds the
 	// in-process compositor's CPU idle-wait in xrEndFrame (layer_commit), so
