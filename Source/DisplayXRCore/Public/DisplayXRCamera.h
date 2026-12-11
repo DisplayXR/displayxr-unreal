@@ -51,8 +51,4 @@ public:
 
 	virtual void BuildTunables(FDisplayXRTunables& OutTunables) override;
 
-private:
-	/** Cached initial FOV to prevent feedback loop with XR overrides. */
-	float CachedFOV = 90.0f;
-	bool bFOVCached = false;
 };
