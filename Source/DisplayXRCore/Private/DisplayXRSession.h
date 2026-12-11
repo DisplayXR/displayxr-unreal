@@ -79,14 +79,13 @@ struct FDisplayXRViewConfig
 	int32 GetTileCount() const { return TileColumns * TileRows; }
 
 	/**
-	 * Views this plug-in submits to xrEndFrame for this mode: the tile count
-	 * clamped to DisplayXRMaxSubmittedViews.
+	 * Views that carry content in a frame of this mode: the tile count
+	 * clamped to DisplayXRMaxSubmittedViews, so 1 in a 1-tile (2D) mode.
 	 *
-	 * The lower bound of 1 is deliberate and is NOT the same as
-	 * GetDesiredNumberOfViews' floor of 2: in a 1-tile (2D) mode we submit a
-	 * single view, which the runtime accepts because we enable
-	 * XR_DXR_display_info and the active mode is itself 1-view (the
-	 * extension-scoped relaxation in the runtime's view-configuration model).
+	 * xrEndFrame always declares DisplayXRMaxSubmittedViews views (the
+	 * PRIMARY_STEREO count); in a 2D frame view 1 repeats view 0. Declaring a
+	 * single view is accepted only while a 1-view mode is active, and a 2D
+	 * frame can still be in flight after the runtime switched to 3D.
 	 */
 	int32 GetSubmittedViewCount() const
 	{

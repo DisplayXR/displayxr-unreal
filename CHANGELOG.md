@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Added
 - **Camera-centric rig: depth can stay constant as the convergence distance changes (#90).** New `UDisplayXRCamera::bScaleDepthWithConvergence` (off by default, so existing levels keep their look). The camera rig's depth gain is `metersToVirtual × InvConvergenceDistance × N` (`XR_DXR_view_rig` §3, N = nominal viewing distance). The plug-in always sent `metersToVirtual = 1`, so depth and head-motion parallax faded as the convergence plane moved away: about 10× less at 10 m than at 1 m. With the option on, it sends `1 / (InvConvergenceDistance × N)`, giving the physical display's depth at any convergence distance. The nominal eye then sits `metersToVirtual ×` its height above the camera, so a far convergence looks down at the true viewing angle. Hand joints on a pre-spec-4 runtime follow the same scale. Rig-frame joints and controllers are unaffected, because the runtime maps them through the glass at finite convergence. Docs: `Docs/DisplayXR/DisplayRigSetup.md`.
 
+### Fixed
+- **No more wrong-layout frame when the display switches between 2D and 3D (#103).** The compositor thread built each frame's projection layer from the live view config, and it also pumps the runtime's events, so the frame in flight at a mode change went out with the new mode's rects: 3D to 2D showed the side-by-side atlas as one flat image for a frame, and 2D to 3D woven quarters of the 2D image. The render thread now records the layout each frame was drawn in (`FDisplayXRFrameLayout`) and hands it over with the image; `xrEndFrame` and the IPC copy use it. The layer always declares two views (the `PRIMARY_STEREO` count); in a 2D frame view 1 repeats view 0, so a 2D frame still in flight after a switch to 3D shows flat instead of failing validation. Docs: `Docs/DisplayXR/CompositorIntegration.md`.
+
 ## [0.12.1] - 2026-11-23
 
 ### Fixed
