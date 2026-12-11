@@ -285,16 +285,26 @@ void FDisplayXRCoreModule::StartupModule()
 		PostEngineInitHandle = FCoreDelegates::OnPostEngineInit.AddRaw(this, &FDisplayXRCoreModule::RegisterDevInputProcessor);
 	}
 
+#if !UE_BUILD_SHIPPING
+	// A developer tool like the I key: not in Shipping, where a console or an
+	// Execute Console Command node could still write files with it (#99).
 	AtlasCaptureCmd = MakeUnique<FAutoConsoleCommand>(
 		TEXT("DisplayXR.CaptureAtlas"),
 		TEXT("Capture the current swapchain atlas to %USERPROFILE%\\Pictures\\DisplayXR\\<ProjectName>-<N>_<cols>x<rows>.png."),
 		FConsoleCommandDelegate::CreateStatic(&FDisplayXRAtlasCapture::RequestCapture));
+#endif
 
 	UE_LOG(LogDisplayXRCore, Log, TEXT("DisplayXR: Core module started (custom HMD path)"));
 }
 
 void FDisplayXRCoreModule::RegisterDevInputProcessor()
 {
+#if UE_BUILD_SHIPPING
+	// Developer keys (I = atlas capture, Shift+F1 = mouse capture) are for the
+	// editor and Development builds only: in a shipped game they would write
+	// files and take keys the game uses (#99).
+	return;
+#else
 	if (!FSlateApplication::IsInitialized() || DevInputProcessor.IsValid())
 	{
 		return;
@@ -302,6 +312,7 @@ void FDisplayXRCoreModule::RegisterDevInputProcessor()
 	DevInputProcessor = MakeShared<FDisplayXRDevInputProcessor>();
 	FSlateApplication::Get().RegisterInputPreProcessor(DevInputProcessor);
 	UE_LOG(LogDisplayXRCore, Log, TEXT("DisplayXR: Slate input preprocessor registered (SHIFT+F1, I)"));
+#endif
 }
 
 void FDisplayXRCoreModule::ShutdownModule()

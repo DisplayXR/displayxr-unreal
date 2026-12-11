@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 - **No crash at exit when `xrGetSystem` fails at start (#98).** The instance is destroyed before the runtime is unloaded, and `Shutdown` no longer calls into an unloaded runtime.
 - **The camera rig follows FOV changes (#100).** `UDisplayXRCamera` read the camera's `FieldOfView` once and kept it; zoom and FOV animation now reach the 3D view.
+- **Developer keys are off in Shipping builds (#99).** `I` (atlas capture) and `Shift+F1` (mouse capture) no longer work, or take the key from the game, in a Shipping build, and the `DisplayXR.CaptureAtlas` console command is not registered there. The editor and Development builds keep them.
 
 ## [0.12.1] - 2026-11-23
 
