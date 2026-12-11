@@ -295,6 +295,12 @@ void FDisplayXRCoreModule::StartupModule()
 
 void FDisplayXRCoreModule::RegisterDevInputProcessor()
 {
+#if UE_BUILD_SHIPPING
+	// Developer keys (I = atlas capture, Shift+F1 = mouse capture) are for the
+	// editor and Development builds only: in a shipped game they would write
+	// files and take keys the game uses (#99).
+	return;
+#else
 	if (!FSlateApplication::IsInitialized() || DevInputProcessor.IsValid())
 	{
 		return;
@@ -302,6 +308,7 @@ void FDisplayXRCoreModule::RegisterDevInputProcessor()
 	DevInputProcessor = MakeShared<FDisplayXRDevInputProcessor>();
 	FSlateApplication::Get().RegisterInputPreProcessor(DevInputProcessor);
 	UE_LOG(LogDisplayXRCore, Log, TEXT("DisplayXR: Slate input preprocessor registered (SHIFT+F1, I)"));
+#endif
 }
 
 void FDisplayXRCoreModule::ShutdownModule()
