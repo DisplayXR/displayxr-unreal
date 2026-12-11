@@ -79,7 +79,7 @@ Compositor thread (independent loop):
   1. xrWaitFrame                               (blocks on runtime vsync)
   2. xrBeginFrame
   3. Signal BeginFrameReadyEvent
-  4. Wait EndFrameReadyEvent (≤ 50ms timeout)
+  4. Wait EndFrameReadyEvent (≤ 500 ms timeout; see AtlasHandoff.md for why not 50 ms)
   5. xrEndFrame with XrCompositionLayerProjection
 
 Game thread:
@@ -183,8 +183,8 @@ view math of its own to fall back to.
 ## Platform notes
 
 - **Windows / D3D12** is the primary development path. Session loads the runtime DLL via `LoadLibraryW` + the OpenXR `XrNegotiateLoaderRuntimeInterface`, which gives us an **in-process compositor** (not `openxr_loader.dll` + IPC). DPI awareness is set to per-monitor at module startup so the backbuffer uses physical pixels.
-- **macOS** loads the runtime `.so`/`.dylib` via `dlopen` and binds via `XR_DXR_cocoa_window_binding`. Current code is stubbed on Mac for the compositor path; validation tracked in [TODO.md](./TODO.md) §5.
-- **Android** shares the runtime-loading pattern but validation is also pending; tracked in [TODO.md](./TODO.md) §5.
+- **macOS** loads the runtime `.so`/`.dylib` via `dlopen` and binds via `XR_DXR_cocoa_window_binding`. Current code is stubbed on Mac for the compositor path; tracked in [TODO.md](./TODO.md) §4.
+- **Android** has no session code yet (no runtime loading, no Vulkan graphics binding); tracked in [TODO.md](./TODO.md) §4.
 
 ## Common gotchas for agents
 

@@ -26,7 +26,7 @@ struct DISPLAYXRCORE_API FDisplayXRTunables
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "DisplayXR", meta = (UIMin = "0.1", UIMax = "10.0"))
 	float PerspectiveFactor = 1.0f;
 
-	/** Virtual display height in world units (0=use physical). Display-centric only. */
+	/** Virtual display height in metres (0=use physical). Display-centric only. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "DisplayXR", meta = (UIMin = "0.0"))
 	float VirtualDisplayHeight = 0.0f;
 

@@ -74,8 +74,8 @@ Then see [QuickStart.md](./QuickStart.md) §3–5 for rig setup and verification
 - **`xrCreateInstance failed`** — runtime loaded but couldn't initialize. Check the 3D display is connected and its driver is running.
 - **`xrCreateSession failed`** — instance created but session failed. This can happen if no display is connected — the plugin still provides display info but won't track eyes.
 - **Build error: `OpenXRHMD module not found`** — the `.uplugin` still has an `OpenXR` dependency (see quirk 1 above). Pull latest or remove the entry manually.
-- **`Session initialized` but rendering is 2D** — the HMD plugin priority bump didn't win. Ensure `DisplayXRCore` is actually loading (`PostConfigInit`). On Mac the compositor path is still being validated (tracked in [TODO.md](./TODO.md) §5); Mac may render in 2D by design until that lands.
+- **`Session initialized` but rendering is 2D** — the HMD plugin priority bump didn't win. Ensure `DisplayXRCore` is actually loading (`PostConfigInit`). On Mac the compositor path is still being validated (tracked in [TODO.md](./TODO.md) §4); Mac may render in 2D by design until that lands.
 
 ## Status
 
-Mac validation (end-to-end session + compositor) is tracked in [TODO.md](./TODO.md) §5 under "Platform coverage". The architecture works on Mac in principle; the last-mile testing is pending.
+Mac validation (end-to-end session + compositor) is tracked in [TODO.md](./TODO.md) §4 under "Platform coverage". The architecture works on Mac in principle; the last-mile testing is pending.
