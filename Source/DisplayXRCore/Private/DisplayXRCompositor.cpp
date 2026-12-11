@@ -220,6 +220,14 @@ void FDisplayXRCompositor::CompositorLoop()
 	UE_LOG(LogDisplayXRCompositor, Log, TEXT("Compositor Thread: Started"));
 	GLog->Flush();
 
+	// A frame call that reports the session or the instance lost. The runtime
+	// returns these on every later call; the loop parks instead of retrying.
+	auto IsLossResult = [](XrResult R)
+	{
+		return R == XR_ERROR_SESSION_LOST || R == XR_ERROR_INSTANCE_LOST;
+	};
+	bool bWasParked = false;
+
 	while (!bStopRequested.Load())
 	{
 		// Pump lifecycle events (STOPPING, EXITING, focus/visibility) on THIS
@@ -236,17 +244,66 @@ void FDisplayXRCompositor::CompositorLoop()
 		// teardown "hang"). Pump first, unconditionally.
 		Session->PumpEvents();
 
-		// Parked (session ended, e.g. post-STOPPING / awaiting EXITING). Wake any
-		// game thread blocked in AcquireImage_GameThread (manual-reset
-		// BeginFrameReadyEvent) so it bails with -1 instead of crawling at its
-		// 500ms timeout while UE shuts down. Keep looping so PumpEvents above can
-		// still receive EXITING and request exit. The loop exits when UE's HMD
-		// shutdown calls StopCompositorThread (bStopRequested).
+		// Parked (session ended, e.g. post-STOPPING / awaiting EXITING or READY;
+		// or lost, awaiting the device's teardown). Wake any game thread blocked
+		// in AcquireImage_GameThread (manual-reset BeginFrameReadyEvent) so it
+		// bails with -1 instead of crawling at its 500ms timeout. Keep looping
+		// so PumpEvents above can still receive EXITING and request exit, or
+		// READY and begin the session again. The loop exits when UE's HMD
+		// shutdown, or the device's teardown after a loss, calls
+		// StopCompositorThread (bStopRequested).
 		if (!Session->IsSessionRunning())
 		{
 			if (BeginFrameReadyEvent) BeginFrameReadyEvent->Trigger();
+			bWasParked = true;
+
+			// Begun again after a stop (PumpEvents, READY): the state only
+			// reaches VISIBLE through frames, so submit empty ones until
+			// PumpEvents marks the session running. UE still gets no image.
+			if (Session->IsRestartWarming())
+			{
+				XrFrameWaitInfo WarmWait = {XR_TYPE_FRAME_WAIT_INFO};
+				XrFrameState WarmState = {XR_TYPE_FRAME_STATE};
+				XrResult WarmResult = xrWaitFrameFunc(XrSess, &WarmWait, &WarmState);
+				if (XR_SUCCEEDED(WarmResult))
+				{
+					Session->SetPredictedDisplayTime((int64)WarmState.predictedDisplayTime);
+					XrFrameBeginInfo WarmBegin = {XR_TYPE_FRAME_BEGIN_INFO};
+					WarmResult = xrBeginFrameFunc(XrSess, &WarmBegin);
+					if (XR_SUCCEEDED(WarmResult))
+					{
+						XrFrameEndInfo WarmEnd = {XR_TYPE_FRAME_END_INFO};
+						WarmEnd.displayTime = WarmState.predictedDisplayTime;
+						WarmEnd.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+						xrEndFrameFunc(XrSess, &WarmEnd);
+					}
+				}
+				if (IsLossResult(WarmResult))
+				{
+					Session->MarkSessionLost(*FString::Printf(TEXT("warm-up frame: %d"), (int)WarmResult));
+				}
+				else
+				{
+					if (!XR_SUCCEEDED(WarmResult)) FPlatformProcess::Sleep(0.016f);
+					Session->OnRestartWarmFrame();
+				}
+				continue;
+			}
+
 			FPlatformProcess::Sleep(0.01f);
 			continue;
+		}
+
+		if (bWasParked)
+		{
+			// Running again after a stop. Drop the handshake state left from
+			// before it (a release signalled for an image of the old run, the
+			// wake-up kept set while parked), so the first frame waits for an
+			// image acquired and released from here on, like a fresh start.
+			bWasParked = false;
+			if (BeginFrameReadyEvent) BeginFrameReadyEvent->Reset();
+			if (EndFrameReadyEvent) EndFrameReadyEvent->Reset();
+			UE_LOG(LogDisplayXRCompositor, Log, TEXT("Compositor Thread: session running again — frame loop resumed"));
 		}
 
 #if PLATFORM_WINDOWS
@@ -279,6 +336,9 @@ void FDisplayXRCompositor::CompositorLoop()
 		XrFrameWaitInfo WI = {XR_TYPE_FRAME_WAIT_INFO};
 		XrFrameState FS = {XR_TYPE_FRAME_STATE};
 		XrResult r = xrWaitFrameFunc(XrSess, &WI, &FS);
+		// Lost: park (next iteration) so the game thread stops waiting for a
+		// frame that never begins — it used to block 500 ms per frame here.
+		if (IsLossResult(r)) { Session->MarkSessionLost(*FString::Printf(TEXT("xrWaitFrame: %d"), (int)r)); continue; }
 		if (!XR_SUCCEEDED(r)) { FPlatformProcess::Sleep(0.016f); continue; }
 
 		// Share predicted display time with game thread for xrLocateViews.
@@ -289,6 +349,7 @@ void FDisplayXRCompositor::CompositorLoop()
 		// xrBeginFrame
 		XrFrameBeginInfo BI = {XR_TYPE_FRAME_BEGIN_INFO};
 		r = xrBeginFrameFunc(XrSess, &BI);
+		if (IsLossResult(r)) { Session->MarkSessionLost(*FString::Printf(TEXT("xrBeginFrame: %d"), (int)r)); continue; }
 		if (!XR_SUCCEEDED(r)) continue;
 
 		LastPredictedDisplayTime.Store((int64)FS.predictedDisplayTime);
@@ -606,6 +667,14 @@ bool FDisplayXRCompositor::Initialize(void* InParentHWND, void* InD3DDevice, voi
 			UE_LOG(LogDisplayXRCompositor, Error, TEXT("Compositor: Session creation failed"));
 			return false;
 		}
+	}
+	// Created but not begun (READY never came, or xrBeginSession failed): the
+	// swapchain and the frame loop wait for a running session, so nothing
+	// would ever be shown. Fail, and the device renders 2D instead.
+	if (!Session->IsSessionRunning())
+	{
+		UE_LOG(LogDisplayXRCompositor, Error, TEXT("Compositor: the session did not start running"));
+		return false;
 	}
 
 	BeginFrameReadyEvent = FPlatformProcess::GetSynchEventFromPool(true /*manualReset*/);

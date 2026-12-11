@@ -116,6 +116,25 @@ and 1 of that mode's grid. The tile-vs-view distinction, and what an N-view
 opt-in would take, are in
 [CompositorIntegration.md](./CompositorIntegration.md#views-vs-tiles).
 
+## Session lifecycle
+
+The session is begun and warmed to VISIBLE in `CreateSessionWithGraphics`,
+before the compositor thread starts. After that the compositor thread owns the
+runtime's events (`FDisplayXRSession::PumpEvents`, serialized with the frame
+calls):
+
+| Event | What the plugin does |
+|---|---|
+| `STOPPING` | `xrEndSession`; the frame loop parks (no frame calls, the game thread gets no image). |
+| `READY` after a stop | `xrBeginSession` again; the parked loop submits empty frames until `VISIBLE`, then the frame loop resumes. |
+| `EXITING` | Requests engine exit, once. |
+| `LOSS_PENDING`, instance loss pending, or `XR_ERROR_SESSION_LOST` / `XR_ERROR_INSTANCE_LOST` from a frame call or `xrPollEvent` | The loop parks for good. On its next `UpdateViewport` the device destroys the compositor and the session (the instance stays), and reports stereo off, so UE renders one normal 2D view. Under the shell, where UE's own window is hidden, the app exits instead. |
+
+If the compositor cannot start (UE not on D3D12, session creation fails, the
+session never begins), the device also reports stereo off and UE renders 2D.
+The editor re-arms both at the next play session; a game stays 2D for the rest
+of the run (the instance is not re-created).
+
 ## Component interface (game code)
 
 Game code and Blueprint nodes never call `FDisplayXRSession` directly. They go through `FDisplayXRPlatform` (static helpers in `DisplayXRPlatform.h`):

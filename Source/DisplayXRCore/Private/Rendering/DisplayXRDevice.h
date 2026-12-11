@@ -48,7 +48,7 @@ public:
 	 * GetCurrentPose returning false -- keep the two in step.
 	 *
 	 * FHeadMountedDisplayBase answers this with IsStereoEnabled() || IsHeadTrackingEnforced(),
-	 * and IsStereoEnabled() is unconditionally true for us, so the base class reports
+	 * and IsStereoEnabled() is true for us whenever 3D runs, so the base class reports
 	 * "head-tracked" whenever the plugin is loaded. Games branch on that to hand camera
 	 * placement to the HMD. UCameraComponent::IsXRHeadTrackedCamera() is the gate, and a
 	 * camera component that takes it drops its own view calculation: Lyra's discards its
@@ -101,6 +101,8 @@ public:
 	virtual bool GetHMDDistortionEnabled(EShadingPath ShadingPath) const override;
 
 	// --- IStereoRendering ---
+	/** True unless 3D is unavailable (IsStereoUnavailable): then UE renders one
+	 *  normal 2D view into its own window. */
 	virtual bool IsStereoEnabled() const override;
 	virtual bool EnableStereo(bool stereo) override;
 	virtual void AdjustViewRect(const int32 ViewIndex, int32& X, int32& Y, uint32& SizeX, uint32& SizeY) const override;
@@ -176,6 +178,24 @@ private:
 	void ComputeViews();
 	void ComputeMonoView(bool bUnionFovValid, const XrFovf& UnionFov);
 
+	/**
+	 * 3D cannot run: the compositor failed to start (bCompositorStartFailed), or
+	 * the runtime lost the session or the instance (FDisplayXRSession::
+	 * IsSessionLost). Stereo is then reported off and the separate render
+	 * target dropped, so UE renders one normal 2D view into its own window.
+	 */
+	bool IsStereoUnavailable() const;
+
+	/**
+	 * Game thread, from UpdateViewport, once the session reports itself lost:
+	 * the compositor thread has parked. Flush rendering (UE may still hold the
+	 * swapchain images as viewport targets), destroy the compositor (thread,
+	 * swapchain, overlay window), then the lost session; the instance stays
+	 * until module shutdown. Under the shell the app exits instead of falling
+	 * back to 2D, because UE's own window stays hidden there.
+	 */
+	void ShutdownCompositorAfterSessionLoss();
+
 	FDisplayXRSession* Session = nullptr;
 	TUniquePtr<FDisplayXRCompositor> Compositor;
 	FVector PlayerViewLocation_GameThread = FVector::ZeroVector;
@@ -214,6 +234,13 @@ private:
 	// UpdateViewport before the next session starts. RearmCompositorCreation()
 	// clears it. Never set in game mode (no session-end notification there).
 	bool bWndProcHookSuppressed = false;
+
+	// Set when a deferred compositor creation was attempted and produced no
+	// compositor (Initialize failed: UE not on D3D12, the runtime refused the
+	// device, the session did not start; or no device/window to bind). Turns
+	// stereo off (IsStereoUnavailable). RearmCompositorCreation() clears it.
+	// Game thread writes; read from any thread like IsStereoEnabled().
+	bool bCompositorStartFailed = false;
 
 	// Host game window HWND, re-cached each UpdateViewport. Used per-frame in
 	// ComputeViews to compute window-relative Kooima inputs (eye offset + screen

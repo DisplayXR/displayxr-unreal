@@ -126,7 +126,7 @@ bool FDisplayXRSession::Initialize()
 	return true;
 }
 
-void FDisplayXRSession::Shutdown()
+void FDisplayXRSession::DestroySession()
 {
 	// Destroy in REVERSE creation order: spaces are children of the session, so
 	// the session must outlive them. xrDestroySession frees all child spaces, so
@@ -165,6 +165,12 @@ void FDisplayXRSession::Shutdown()
 		}
 		Session = XR_NULL_HANDLE;
 	}
+	SessionState.Store(XR_SESSION_STATE_UNKNOWN);
+}
+
+void FDisplayXRSession::Shutdown()
+{
+	DestroySession();
 
 	if (Instance != XR_NULL_HANDLE)
 	{
@@ -1749,6 +1755,9 @@ bool FDisplayXRSession::CreateSessionWithGraphics(void* D3DDevice, void* Command
 	}
 	bTextureModeBound = (WindowHandle != nullptr && SharedTextureHandle != nullptr);
 	bParkedForRebind.Store(false);
+	// A new session (the editor's next play session after a loss): not lost.
+	bSessionLost.Store(false);
+	bRestartWarming = false;
 
 	// Create reference space
 	PFN_xrCreateReferenceSpace xrCreateReferenceSpaceFunc = nullptr;
@@ -1947,28 +1956,86 @@ void FDisplayXRSession::PumpEvents()
 	// XR_EVENT_UNAVAILABLE (a POSITIVE/"succeeded" code) when the queue is empty,
 	// so XR_SUCCEEDED would spin this thread forever.
 	XrEventDataBuffer EventData = {XR_TYPE_EVENT_DATA_BUFFER};
-	while (xrPollEventFunc(Instance, &EventData) == XR_SUCCESS)
+	XrResult PollResult = XR_SUCCESS;
+	while ((PollResult = xrPollEventFunc(Instance, &EventData)) == XR_SUCCESS)
 	{
 		if (EventData.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED)
 		{
 			auto* SC = (XrEventDataSessionStateChanged*)&EventData;
 			SessionState.Store(SC->state);
+			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: session state -> %d"), (int)SC->state);
 
 			if (SC->state == XR_SESSION_STATE_STOPPING)
 			{
-				// End the session and park the compositor loop. Final teardown
-				// (xrDestroySession) happens in Shutdown() on the game thread,
-				// serialized after StopCompositorThread() joins this thread.
+				// End the session and park the compositor loop. The runtime then
+				// posts IDLE and either EXITING (it asked the app to exit: the
+				// shell's close, the window's close) or READY (begin again,
+				// below). xrDestroySession happens in Shutdown() on the game
+				// thread, serialized after StopCompositorThread() joins this
+				// thread.
 				if (!xrEndSessionFunc)
 				{
 					xrGetInstanceProcAddrFunc(Instance, "xrEndSession", (PFN_xrVoidFunction*)&xrEndSessionFunc);
 				}
+				XrResult EndResult = XR_ERROR_FUNCTION_UNSUPPORTED;
 				if (xrEndSessionFunc)
 				{
-					xrEndSessionFunc(Session);
+					EndResult = xrEndSessionFunc(Session);
 				}
 				bSessionRunning.Store(false);
-				UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: STOPPING — session ended, frame loop parked"));
+				bRestartWarming = false;
+				UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: STOPPING — session ended (%d), frame loop parked"), (int)EndResult);
+			}
+			else if (SC->state == XR_SESSION_STATE_READY)
+			{
+				// READY after a stop: the runtime wants the session running
+				// again (OpenXR: READY -> xrBeginSession). The first READY,
+				// right after xrCreateSession, is drained and begun by
+				// CreateSessionWithGraphics before this thread exists, so this
+				// is only ever a restart. Begun here, on the thread that owns
+				// the frame calls; the frame loop stays parked and submits empty
+				// frames until the state reaches VISIBLE (IsRestartWarming), as
+				// the warm-up at session creation does, so the image handshake
+				// starts clean.
+				if (!bSessionRunning.Load() && !bRestartWarming && !bExitRequested && !bSessionLost.Load())
+				{
+					PFN_xrBeginSession BeginSessionFunc = nullptr;
+					xrGetInstanceProcAddrFunc(Instance, "xrBeginSession", (PFN_xrVoidFunction*)&BeginSessionFunc);
+					XrSessionBeginInfo BeginInfo = {XR_TYPE_SESSION_BEGIN_INFO};
+					// The same type as the first begin (CreateSessionWithGraphics);
+					// see DisplayXRMaxSubmittedViews.
+					BeginInfo.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+					const XrResult BeginResult = BeginSessionFunc
+						? BeginSessionFunc(Session, &BeginInfo) : XR_ERROR_FUNCTION_UNSUPPORTED;
+					if (XR_SUCCEEDED(BeginResult))
+					{
+						bRestartWarming = true;
+						RestartWarmFramesLeft = 60;
+						UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: READY — session begun again, warming up"));
+					}
+					else
+					{
+						UE_LOG(LogDisplayXRSession, Warning, TEXT("DisplayXR Session: READY — xrBeginSession failed (%d); frame loop stays parked"), (int)BeginResult);
+					}
+				}
+			}
+			else if (SC->state == XR_SESSION_STATE_VISIBLE || SC->state == XR_SESSION_STATE_FOCUSED)
+			{
+				// A restarted session is warm: hand the frame loop back to UE.
+				if (bRestartWarming)
+				{
+					bRestartWarming = false;
+					bSessionRunning.Store(true);
+					UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: session running again (state %d)"), (int)SC->state);
+				}
+			}
+			else if (SC->state == XR_SESSION_STATE_LOSS_PENDING)
+			{
+				// The session is being lost (in-process: the compositor's
+				// display device was removed or reset). OpenXR: destroy it.
+				// Done on the game thread once the compositor is gone
+				// (FDisplayXRDevice); until then the frame loop stays parked.
+				MarkSessionLost(TEXT("LOSS_PENDING"));
 			}
 			else if (SC->state == XR_SESSION_STATE_EXITING)
 			{
@@ -1979,6 +2046,7 @@ void FDisplayXRSession::PumpEvents()
 				// exits, instead of spinning a parked, session-less frame loop
 				// forever (the teardown "hang"). Guarded to request exit once.
 				bSessionRunning.Store(false);
+				bRestartWarming = false;
 				if (!bExitRequested)
 				{
 					bExitRequested = true;
@@ -2017,7 +2085,44 @@ void FDisplayXRSession::PumpEvents()
 			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: display hardware is now in %s (the tile layout follows the rendering mode, not this)"),
 				HS->hardwareDisplay3D ? TEXT("3D") : TEXT("2D"));
 		}
+		else if (EventData.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING)
+		{
+			// The instance is going away, and the session with it.
+			MarkSessionLost(TEXT("instance loss pending"));
+		}
 		EventData = {XR_TYPE_EVENT_DATA_BUFFER};
+	}
+
+	// The runtime's IPC client posts no loss event when the service dies: every
+	// call, this one included, returns XR_ERROR_INSTANCE_LOST.
+	if (PollResult == XR_ERROR_INSTANCE_LOST)
+	{
+		MarkSessionLost(TEXT("xrPollEvent: XR_ERROR_INSTANCE_LOST"));
+	}
+}
+
+void FDisplayXRSession::OnRestartWarmFrame()
+{
+	if (bRestartWarming && --RestartWarmFramesLeft <= 0)
+	{
+		// As at session creation: non-fatal, the poll keeps advancing the state
+		// and the first frames may be empty until VISIBLE.
+		bRestartWarming = false;
+		bSessionRunning.Store(true);
+		UE_LOG(LogDisplayXRSession, Warning,
+			TEXT("DisplayXR Session: restarted session did not reach VISIBLE (state %d); running anyway, relying on the compositor-thread poll"),
+			(int)SessionState.Load());
+	}
+}
+
+void FDisplayXRSession::MarkSessionLost(const TCHAR* Why)
+{
+	bSessionRunning.Store(false);
+	bRestartWarming = false;
+	if (!bSessionLost.Exchange(true))
+	{
+		UE_LOG(LogDisplayXRSession, Warning,
+			TEXT("DisplayXR Session: session lost (%s) — frame loop parked; the device falls back to 2D"), Why);
 	}
 }
 
