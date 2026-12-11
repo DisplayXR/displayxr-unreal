@@ -107,6 +107,11 @@ public:
 	 *  (black band / shifted tile). Window-relative perspective is via Kooima. */
 	bool UsesArrayCopyPath() const { return bUseCopyPath; }
 
+	/** What UsesArrayCopyPath() will return once Init runs. Read from the
+	 *  environment (XRT_FORCE_MODE=ipc, DISPLAYXR_WORKSPACE_SESSION), so it is
+	 *  fixed for the process and known before the compositor exists. */
+	static bool WantsArrayCopyPath();
+
 	/** Texture-mode preview (#38): the woven output texture the runtime weaves
 	 *  into, wrapped for UE sampling. Invalid outside texture mode or before
 	 *  session creation. Game thread reads only (hand the ref to the render

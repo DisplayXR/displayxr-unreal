@@ -22,6 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 - **No more wrong-layout frame when the display switches between 2D and 3D (#103).** The compositor thread built each frame's projection layer from the live view config, and it also pumps the runtime's events, so the frame in flight at a mode change went out with the new mode's rects: 3D to 2D showed the side-by-side atlas as one flat image for a frame, and 2D to 3D woven quarters of the 2D image. The render thread now records the layout each frame was drawn in (`FDisplayXRFrameLayout`) and hands it over with the image; `xrEndFrame` and the IPC copy use it. The layer always declares two views (the `PRIMARY_STEREO` count); in a 2D frame view 1 repeats view 0, so a 2D frame still in flight after a switch to 3D shows flat instead of failing validation. Docs: `Docs/DisplayXR/CompositorIntegration.md`.
 
+### Fixed
+- **On-screen debug text sits flat on the screen at its normal size (#69).** UE draws the debug canvas (`AddOnScreenDebugMessage`, `stat` text, the console) through the device's stereo layers when it has any. The plug-in inherited UE's default stereo layers, which show that canvas as a face-locked quad 1 m in front of the camera and 1.2 m wide: right for a headset, but on a 3D display the text floated in front of the screen and was far too large, in 2D as well as 3D. On the per-eye UI path (the default game path, Windows D3D12) the device's stereo layers now only record the debug canvas layer, and its texture (with alpha) is composited flat into every tile on top of the window UI, with the text sized by the panel's Windows display scale. `UStereoLayerComponent` quads are not drawn on that path. The editor and the IPC array-copy path are unchanged.
+
 ## [0.12.1] - 2026-11-23
 
 ### Fixed

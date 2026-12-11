@@ -9,6 +9,7 @@
 #include "SceneViewExtension.h"
 #include "DisplayXRSession.h"
 #include "DisplayXRCompositor.h"
+#include "DisplayXRDebugCanvasLayers.h"
 #include "RenderGraphBuilder.h"
 #include "Misc/EngineVersionComparison.h"
 
@@ -100,8 +101,10 @@ public:
 	virtual bool IsChromaAbCorrectionEnabled() const override;
 	virtual IHeadMountedDisplay* GetHMDDevice() override;
 	virtual bool GetHMDDistortionEnabled(EShadingPath ShadingPath) const override;
+	virtual FIntPoint GetIdealDebugCanvasRenderTargetSize() const override;
 
 	// --- IStereoRendering ---
+	virtual IStereoLayers* GetStereoLayers() override;
 	virtual bool IsStereoEnabled() const override;
 	virtual bool EnableStereo(bool stereo) override;
 	virtual void AdjustViewRect(const int32 ViewIndex, int32& X, int32& Y, uint32& SizeX, uint32& SizeY) const override;
@@ -273,6 +276,12 @@ private:
 
 	// Latched from r.DisplayXR.UIPerEyeTiles at construction.
 	bool bUIPerEyeTiles = true;
+
+	// Latched at construction: the debug canvas (on-screen debug messages, stat
+	// text, the console) is composited flat into every eye tile with the window
+	// UI, instead of UE's default face-locked stereo layer. See GetStereoLayers().
+	bool bDebugCanvasInUILayer = false;
+	TUniquePtr<FDisplayXRDebugCanvasLayers> DebugCanvasLayers;
 
 	// True when this frame's atlas goes through UE's own render target so the
 	// window UI Slate paints can be composited into every eye tile: game path
