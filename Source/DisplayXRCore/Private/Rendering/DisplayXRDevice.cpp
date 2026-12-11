@@ -11,6 +11,8 @@
 #include "Widgets/SViewport.h"
 #include "Widgets/SWindow.h"
 #include "Engine/GameViewportClient.h"
+#include "Slate/SceneViewport.h"
+#include "Misc/EngineVersionComparison.h"
 #include "HAL/PlatformApplicationMisc.h"
 #include "Misc/CommandLine.h"
 #include "UnrealEngine.h"
@@ -302,9 +304,16 @@ static bool ApplyInstancedStereoWorkarounds(const FDisplayXRSession* Session)
 		return false;
 	}
 
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+	const TCHAR* MultiViewport = Aspects.IsInstancedMultiViewportEnabled() ? TEXT("on") : TEXT("off");
+#else
+	// UE 5.8: instanced stereo is always the multi-viewport path; the separate
+	// query is deprecated.
+	const TCHAR* MultiViewport = TEXT("on");
+#endif
 	UE_LOG(LogDisplayXRDevice, Log,
 		TEXT("[%s] Instanced stereo is compiled in (vr.InstancedStereo=1, multi-viewport %s). Both eyes render in one pass into the side-by-side atlas."),
-		WorldCtxTag(), Aspects.IsInstancedMultiViewportEnabled() ? TEXT("on") : TEXT("off"));
+		WorldCtxTag(), MultiViewport);
 
 	// ISR draws exactly two eyes, side by side, both at Y = 0 (FSceneRenderer::
 	// SetStereoViewport hard-codes MinY = 0 and pairs view N with view N+1).
@@ -383,8 +392,22 @@ FDisplayXRDevice::FDisplayXRDevice(const FAutoRegister& AutoRegister, FDisplayXR
 	, Session(InSession)
 {
 	bUIPerEyeTiles = CVarDisplayXRUIPerEyeTiles.GetValueOnGameThread() != 0;
-	UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] DisplayXR Device: Created (UI per eye tile: %s)"),
-		WorldCtxTag(), bUIPerEyeTiles ? TEXT("on") : TEXT("off"));
+	// Same conditions as UsesUIPerEyeTiles(), with the compositor's own
+	// (Windows, D3D12) in place of the compositor, which does not exist yet.
+	// Must not change later: see GetStereoLayers(). The editor keeps UE's
+	// default (its preview has its own hand-off).
+	bDebugCanvasInUILayer = PLATFORM_WINDOWS
+		&& bUIPerEyeTiles
+		&& !GIsEditor
+		&& GDynamicRHI && RHIGetInterfaceType() == ERHIInterfaceType::D3D12
+		&& !FDisplayXRPlatform::bRequestSharedTextureBinding
+		&& !FDisplayXRCompositor::WantsArrayCopyPath();
+	if (bDebugCanvasInUILayer)
+	{
+		DebugCanvasLayers = MakeUnique<FDisplayXRDebugCanvasLayers>();
+	}
+	UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] DisplayXR Device: Created (UI per eye tile: %s, debug text in the UI layer: %s)"),
+		WorldCtxTag(), bUIPerEyeTiles ? TEXT("on") : TEXT("off"), bDebugCanvasInUILayer ? TEXT("yes") : TEXT("no"));
 
 	bInstancedStereoCompiledIn = ApplyInstancedStereoWorkarounds(InSession);
 }
@@ -398,6 +421,87 @@ bool FDisplayXRDevice::UsesUIPerEyeTiles() const
 		&& !FDisplayXRPlatform::bRequestSharedTextureBinding
 		&& Compositor.IsValid()
 		&& !Compositor->UsesArrayCopyPath();
+}
+
+IStereoLayers* FDisplayXRDevice::GetStereoLayers()
+{
+	// UE draws the debug canvas (AddOnScreenDebugMessage, stat text, the
+	// console) through the device's stereo layers whenever it has any
+	// (FDebugCanvasDrawer::InitDebugCanvas). FHeadMountedDisplayBase supplies
+	// FDefaultStereoLayers, which renders that canvas as a face-locked quad
+	// 1 m in front of the camera and 1.2 m wide (GetDebugCanvasLayerDesc):
+	// right for a headset, but on a 3D display it floats in front of the
+	// screen, far too large. FDisplayXRDebugCanvasLayers only records the
+	// layer, and RenderTexture_RenderThread composites its texture flat into
+	// every tile at the screen plane, like UMG.
+	//
+	// Not nullptr: without stereo layers UE paints the canvas straight into
+	// the window target, writing colour but no alpha, so the per-eye
+	// composite would add it to the scene (shadows and backgrounds vanish).
+	// The layer texture carries alpha.
+	//
+	// The answer must not change while the game runs: the canvas only
+	// destroys its layer through GetStereoLayers(). Hence the latch.
+	//
+	// UStereoLayerComponent quads are not drawn in this mode.
+	if (DebugCanvasLayers)
+	{
+		return DebugCanvasLayers.Get();
+	}
+	return FHeadMountedDisplayBase::GetStereoLayers();
+}
+
+#if PLATFORM_WINDOWS
+#include "Windows/AllowWindowsPlatformTypes.h"
+#include <shellscalingapi.h>
+#include "Windows/HideWindowsPlatformTypes.h"
+#pragma comment(lib, "Shcore.lib")
+#endif
+#include "Widgets/SWindow.h"
+
+// The scale Windows applies to UI on the monitor the game window is on
+// (3.0 on a 300% panel).
+static float GetGameWindowMonitorScale()
+{
+#if PLATFORM_WINDOWS
+	if (GEngine && GEngine->GameViewport)
+	{
+		const TSharedPtr<SWindow> Window = GEngine->GameViewport->GetWindow();
+		if (Window.IsValid() && Window->GetNativeWindow().IsValid())
+		{
+			const HWND Hwnd = (HWND)Window->GetNativeWindow()->GetOSWindowHandle();
+			UINT DpiX = 0, DpiY = 0;
+			if (Hwnd && SUCCEEDED(GetDpiForMonitor(MonitorFromWindow(Hwnd, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &DpiX, &DpiY)) && DpiX > 0)
+			{
+				return DpiX / 96.0f;
+			}
+		}
+	}
+#endif
+	return 1.0f;
+}
+
+FIntPoint FDisplayXRDevice::GetIdealDebugCanvasRenderTargetSize() const
+{
+	// UGameViewportClient::Draw lays the debug canvas out in this size whenever
+	// stereo is on, then scales it to the layer texture, which is
+	// viewport-sized. The base 1024x1024 would stretch the text. The layer
+	// canvas runs at DPI scale 1, so dividing by a DPI scale sets the text
+	// size. UE's own DPI scale is 1 in a game unless the project turns high
+	// DPI on (bAllowHighDPIInGameMode), and DisplayXRCore makes the process
+	// per-monitor DPI-aware, so Windows no longer enlarges the game either:
+	// on a 300% panel the text would be a third of its usual size. So use the
+	// panel's own UI scale when it is larger.
+	if (bDebugCanvasInUILayer && GEngine && GEngine->GameViewport && GEngine->GameViewport->Viewport)
+	{
+		const FIntPoint Size = GEngine->GameViewport->Viewport->GetSizeXY();
+		const float DPIScale = FMath::Max3(GEngine->GameViewport->GetDPIScale(), GetGameWindowMonitorScale(), 0.1f);
+		if (Size.X > 0 && Size.Y > 0)
+		{
+			return FIntPoint(FMath::Max(FMath::RoundToInt(Size.X / DPIScale), 1), FMath::Max(FMath::RoundToInt(Size.Y / DPIScale), 1));
+		}
+	}
+	return FHeadMountedDisplayBase::GetIdealDebugCanvasRenderTargetSize();
 }
 
 FDisplayXRDevice::~FDisplayXRDevice()
@@ -580,12 +684,6 @@ void FDisplayXRDevice::SeedGameWindowPosition()
 	UE_LOG(LogDisplayXRDevice, Log, TEXT("Open on the 3D display: the game window is created on the panel at %d,%d (-WinX/-WinY seeded)"),
 		P.Origin.X, P.Origin.Y);
 #endif
-}
-
-bool FDisplayXRDevice::OnStartGameFrame(FWorldContext& WorldContext)
-{
-	PlaceGameWindowOnDisplay();
-	return false;
 }
 
 void FDisplayXRDevice::PlaceGameWindowOnDisplay()
@@ -973,7 +1071,7 @@ int32 FDisplayXRDevice::GetDesiredNumberOfViews(bool bStereoRequested) const
 	//
 	// UE also requires at least 2 views when stereo is enabled, so the 2D
 	// (1-tile) mode keeps rendering 2 UE views; the compositor still submits a
-	// single view there (GetSubmittedViewCount), exactly as before this change.
+	// single view's content there (GetSubmittedViewCount; view 1 repeats it).
 	return DisplayXRMaxSubmittedViews;
 }
 
@@ -1008,37 +1106,70 @@ bool FDisplayXRDevice::ShouldUseSeparateRenderTarget() const
 	return bSeparate;
 }
 
-bool FDisplayXRDevice::AllocateRenderTargetTexture(uint32 Index, uint32 SizeX, uint32 SizeY, uint8 Format,
-	uint32 NumMips, ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags,
-	FTextureRHIRef& OutTargetableTexture, FTextureRHIRef& OutShaderResourceTexture, uint32 NumSamples)
+FDisplayXRDevice::EAtlasTarget FDisplayXRDevice::ChooseAtlasTarget(TArray<FTextureRHIRef>& OutSwapchainImages) const
 {
 	// Editor in-tab texture mode: refuse. FSceneViewport's allocation sites run
 	// REGARDLESS of ShouldUseSeparateRenderTarget, and a successful allocation
 	// here parks the viewport on a separate RT anyway — which starves Slate
 	// presents (the window only repaints on input) and re-opens the
-	// stereo-composite trap. Returning false keeps the viewport on its normal
-	// window-backed target; PostRenderViewFamily copies the atlas out of it.
+	// stereo-composite trap. Leaving it to the engine keeps the viewport on its
+	// normal window-backed target; PostRenderViewFamily copies the atlas out of it.
+	if (FDisplayXRPlatform::bRequestSharedTextureBinding)
+	{
+		return EAtlasTarget::EngineDefault;
+	}
+
+	// Compositor not ready yet: a transient target of ours until it is.
+	if (!Compositor.IsValid() || !Compositor->IsReady())
+	{
+		return EAtlasTarget::OwnTarget;
+	}
+
+	// Per-eye UI: UE renders the atlas into its own target (window-sized — see
+	// CalculateRenderTargetSize). PostRenderViewFamily copies the tiles into an
+	// acquired swapchain image and RenderTexture_RenderThread composites the UI
+	// Slate paints into that target.
+	if (UsesUIPerEyeTiles())
+	{
+		return EAtlasTarget::OwnTarget;
+	}
+
+	if (!Compositor->GetSwapchainImagesRHI(OutSwapchainImages) || OutSwapchainImages.Num() == 0)
+	{
+		return EAtlasTarget::OwnTarget;
+	}
+	return EAtlasTarget::Swapchain;
+}
+
+// Force B8G8R8A8 for our own target so it matches the swapchain format
+// (GetActualColorSwapchainFormat) instead of the engine's back-buffer default.
+static FRHITextureCreateDesc DisplayXROwnAtlasDesc(uint32 SizeX, uint32 SizeY, uint32 NumMips, uint32 NumSamples,
+	ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags)
+{
+	return FRHITextureCreateDesc::Create2D(TEXT("DisplayXRAtlas"), SizeX, SizeY, PF_B8G8R8A8)
+		.SetNumMips(NumMips)
+		.SetNumSamples(NumSamples)
+		.SetFlags(Flags | TargetableTextureFlags | ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::ShaderResource)
+		.SetInitialState(ERHIAccess::SRVMask);
+}
+
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+bool FDisplayXRDevice::AllocateRenderTargetTexture(uint32 Index, uint32 SizeX, uint32 SizeY, uint8 Format,
+	uint32 NumMips, ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags,
+	FTextureRHIRef& OutTargetableTexture, FTextureRHIRef& OutShaderResourceTexture, uint32 NumSamples)
+{
+	// Singular allocator: UE calls it when AllocateRenderTargetTextures returns
+	// false. Editor in-tab texture mode refuses here too (see ChooseAtlasTarget).
 	if (FDisplayXRPlatform::bRequestSharedTextureBinding)
 	{
 		return false;
 	}
 
-	// Singular allocator. Only hit when AllocateRenderTargetTextures returns
-	// false (compositor not yet ready). Force B8G8R8A8 so the transient default
-	// RT matches swapchain format expectations.
-	const EPixelFormat DesiredFormat = PF_B8G8R8A8;
-
-	FRHITextureCreateDesc Desc =
-		FRHITextureCreateDesc::Create2D(TEXT("DisplayXRAtlas"), SizeX, SizeY, DesiredFormat)
-		.SetNumMips(NumMips)
-		.SetNumSamples(NumSamples)
-		.SetFlags(Flags | TargetableTextureFlags | ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::ShaderResource)
-		.SetInitialState(ERHIAccess::SRVMask);
-
-	OutTargetableTexture = OutShaderResourceTexture = RHICreateTexture(Desc);
+	OutTargetableTexture = OutShaderResourceTexture =
+		RHICreateTexture(DisplayXROwnAtlasDesc(SizeX, SizeY, NumMips, NumSamples, Flags, TargetableTextureFlags));
 
 	UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] AllocateRenderTargetTexture (singular fallback) %ux%u fmt=%d"),
-		WorldCtxTag(), SizeX, SizeY, (int)DesiredFormat);
+		WorldCtxTag(), SizeX, SizeY, (int)PF_B8G8R8A8);
 	GLog->Flush();
 
 	return OutTargetableTexture.IsValid();
@@ -1049,32 +1180,16 @@ bool FDisplayXRDevice::AllocateRenderTargetTextures(uint32 SizeX, uint32 SizeY, 
 	TArray<FTextureRHIRef>& OutTargetableTextures,
 	TArray<FTextureRHIRef>& OutShaderResourceTextures, uint32 NumSamples)
 {
-	// Editor in-tab texture mode: refuse (see AllocateRenderTargetTexture).
-	if (FDisplayXRPlatform::bRequestSharedTextureBinding)
-	{
-		return false;
-	}
-
-	if (!Compositor.IsValid() || !Compositor->IsReady())
-	{
-		// Fall back to UE's default / singular allocator until compositor is ready.
-		return false;
-	}
-
-	// Per-eye UI: UE renders the atlas into its own target (the singular
-	// allocator above, window-sized — see CalculateRenderTargetSize).
-	// PostRenderViewFamily copies the tiles into an acquired swapchain image and
-	// RenderTexture_RenderThread composites the UI Slate paints into that target.
-	if (UsesUIPerEyeTiles())
+	TArray<FTextureRHIRef> Wrapped;
+	const EAtlasTarget Target = ChooseAtlasTarget(Wrapped);
+	if (Target == EAtlasTarget::OwnTarget && UsesUIPerEyeTiles() && Compositor.IsValid() && Compositor->IsReady())
 	{
 		UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] AllocateRenderTargetTextures -> own atlas RT (UI per eye tile), %ux%u"),
 			WorldCtxTag(), SizeX, SizeY);
-		return false;
 	}
-
-	TArray<FTextureRHIRef> Wrapped;
-	if (!Compositor->GetSwapchainImagesRHI(Wrapped) || Wrapped.Num() == 0)
+	if (Target != EAtlasTarget::Swapchain)
 	{
+		// EngineDefault: UE's own target. OwnTarget: the singular allocator above.
 		return false;
 	}
 
@@ -1085,6 +1200,46 @@ bool FDisplayXRDevice::AllocateRenderTargetTextures(uint32 SizeX, uint32 SizeY, 
 		WorldCtxTag(), Wrapped.Num(), SizeX, SizeY);
 	return true;
 }
+#else
+bool FDisplayXRDevice::AllocateRenderTargetTextures(FRHICommandListBase& RHICmdList, uint32 SizeX, uint32 SizeY,
+	uint8 Format, uint32 NumLayers, ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags,
+	TArray<FTextureRHIRef>& OutTargetableTextures,
+	TArray<FTextureRHIRef>& OutShaderResourceTextures, uint32 NumSamples)
+{
+	// UE 5.8 has no singular allocator to fall back on: when it gets false it
+	// makes a target in the back-buffer format. So make our own target here,
+	// exactly as the singular allocator did on 5.7.
+	TArray<FTextureRHIRef> Wrapped;
+	switch (ChooseAtlasTarget(Wrapped))
+	{
+	case EAtlasTarget::EngineDefault:
+		return false;
+
+	case EAtlasTarget::OwnTarget:
+	{
+		FTextureRHIRef Texture = RHICmdList.CreateTexture(
+			DisplayXROwnAtlasDesc(SizeX, SizeY, 1, NumSamples, Flags, TargetableTextureFlags));
+		if (!Texture.IsValid())
+		{
+			return false;
+		}
+		OutTargetableTextures = { Texture };
+		OutShaderResourceTextures = { Texture };
+		UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] AllocateRenderTargetTextures -> own atlas RT %ux%u fmt=%d%s"),
+			WorldCtxTag(), SizeX, SizeY, (int)PF_B8G8R8A8, UsesUIPerEyeTiles() ? TEXT(" (UI per eye tile)") : TEXT(""));
+		return true;
+	}
+
+	case EAtlasTarget::Swapchain:
+	default:
+		OutTargetableTextures = Wrapped;
+		OutShaderResourceTextures = Wrapped;
+		UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] AllocateRenderTargetTextures -> %d swapchain images (%ux%u)"),
+			WorldCtxTag(), Wrapped.Num(), SizeX, SizeY);
+		return true;
+	}
+}
+#endif
 
 int32 FDisplayXRDevice::AcquireColorTexture()
 {
@@ -1113,7 +1268,7 @@ bool FDisplayXRDevice::GetUITargetSize(const FViewport& Viewport, uint32& OutW, 
 	// out in and clips it to — no HWND involved. Deliberately not
 	// CacheWindowSize(): it prefers the compositor's bound overlay, whose size
 	// the runtime derives from what we render (a feedback loop), and it reads
-	// GameHWND, which UpdateViewport clears on frames that carry no viewport
+	// GameHWND, which UpdateGameWindow clears on frames that carry no viewport
 	// widget. Both made the target alternate between window and panel size every
 	// few frames, reallocating constantly and tripping D3D12's scissor ensure.
 	const FIntPoint Size = Viewport.GetSizeXY();
@@ -1279,10 +1434,49 @@ static TSharedPtr<SWidget> GetTopMostWidget(TSharedPtr<SWidget> Widget)
 	return Widget;
 }
 
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
 void FDisplayXRDevice::UpdateViewport(bool bUseSeparateRenderTarget, const FViewport& Viewport, SViewport* ViewportWidget)
 {
 	FXRRenderTargetManager::UpdateViewport(bUseSeparateRenderTarget, Viewport, ViewportWidget);
+	UpdateGameWindow(ViewportWidget);
+}
+#endif
 
+bool FDisplayXRDevice::OnStartGameFrame(FWorldContext& WorldContext)
+{
+	// Open on the 3D display (#93), on every engine version. Placed before
+	// UpdateGameWindow, as on 5.7, where UpdateGameWindow runs later in the
+	// frame (UpdateViewport, at the viewport draw).
+	PlaceGameWindowOnDisplay();
+
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+	// UE 5.8 no longer calls IStereoRenderTargetManager::UpdateViewport, which
+	// is where this device found the game window, created the compositor and
+	// ticked it (#92). Do the same at the start of each world tick, for that
+	// world's own game viewport: a game or PIE world has one, the editor world
+	// does not. Same gate as 5.7's call: a viewport that allows stereo.
+	UGameViewportClient* Client = WorldContext.GameViewport;
+	FSceneViewport* Viewport = Client ? Client->GetGameViewport() : nullptr;
+	if (!Viewport || !Viewport->IsStereoRenderingAllowed())
+	{
+		return false;
+	}
+	// 5.7 called UpdateViewport only from a viewport draw, so the window was
+	// always up. A world can tick before that: wait for the native window, or
+	// the one-shot compositor creation would run without a window handle.
+	TSharedPtr<SWindow> Window = Client->GetWindow();
+	if (!Window.IsValid() || !Window->GetNativeWindow().IsValid())
+	{
+		return false;
+	}
+	TSharedPtr<SViewport> Widget = Client->GetGameViewportWidget();
+	UpdateGameWindow(Widget.Get());
+#endif
+	return false;
+}
+
+void FDisplayXRDevice::UpdateGameWindow(SViewport* ViewportWidget)
+{
 	// Resolve the game window HWND from the viewport widget chain. Cached on the
 	// device so ComputeViews can re-query window rect each frame for window-
 	// relative Kooima math.
@@ -1327,7 +1521,7 @@ void FDisplayXRDevice::UpdateViewport(bool bUseSeparateRenderTarget, const FView
 		if (FDisplayXRPlatform::OverrideCompositorHWND)
 		{
 			WindowHandle = FDisplayXRPlatform::OverrideCompositorHWND;
-			UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] UpdateViewport: using OverrideCompositorHWND=%p"),
+			UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] UpdateGameWindow: using OverrideCompositorHWND=%p"),
 				WorldCtxTag(), WindowHandle);
 		}
 
@@ -1359,7 +1553,7 @@ void FDisplayXRDevice::ShutdownCompositorForSessionEnd()
 	check(IsInGameThread());
 
 	// Stay disarmed: creation only re-opens at RearmCompositorCreation(), so a
-	// trailing UpdateViewport during teardown cannot bind a new compositor to a
+	// trailing UpdateGameWindow during teardown cannot bind a new compositor to a
 	// window that is about to be destroyed.
 	bCompositorCreationAttempted = true;
 
@@ -1412,10 +1606,10 @@ void FDisplayXRDevice::RearmCompositorCreation()
 {
 	check(IsInGameThread());
 
-	// Re-arm even if a compositor somehow survived: UpdateViewport only builds
+	// Re-arm even if a compositor somehow survived: UpdateGameWindow only builds
 	// one when the pointer is null, so this cannot double-create.
 	bCompositorCreationAttempted = false;
-	// The next UpdateViewport re-installs the move/resize subclass on the new
+	// The next UpdateGameWindow re-installs the move/resize subclass on the new
 	// session's window.
 	bWndProcHookSuppressed = false;
 
@@ -1451,6 +1645,7 @@ void FDisplayXRDevice::RenderTexture_RenderThread(FRDGBuilder& GraphBuilder, FRD
 	}
 
 	FRDGTextureRef DstRDG = RegisterExternalTexture(GraphBuilder, PendingUI_RT.Swapchain.GetReference(), TEXT("DisplayXRSwapchainDst"));
+	const FDisplayXRFrameLayout Layout = PendingUI_RT.Layout;
 
 	// The target is window-sized here (CalculateRenderTargetSize), so Slate
 	// painted the UI 1:1 and the whole texture is the UI layer.
@@ -1468,13 +1663,29 @@ void FDisplayXRDevice::RenderTexture_RenderThread(FRDGBuilder& GraphBuilder, FRD
 		}
 	}
 
+	// The debug canvas on top, from its own viewport-sized texture: drawn by
+	// Slate before this call, premultiplied, with alpha. See GetStereoLayers().
+	if (FRHITexture* DebugCanvasRHI = DebugCanvasLayers ? DebugCanvasLayers->GetDebugCanvasTexture_RenderThread() : nullptr)
+	{
+		FRDGTextureRef DebugCanvas = RegisterExternalTexture(GraphBuilder, DebugCanvasRHI, TEXT("DisplayXRDebugCanvas"));
+		const FIntRect DebugRect(FIntPoint::ZeroValue, DebugCanvas->Desc.Extent);
+		for (const FIntRect& Tile : PendingUI_RT.TileRects)
+		{
+			if (!Tile.IsEmpty())
+			{
+				AddXRCopyTexturePass(GraphBuilder, RDG_EVENT_NAME("DisplayXRDebugCanvasToEyeTile"),
+					DebugCanvas, DebugRect, DstRDG, Tile, Options);
+			}
+		}
+	}
+
 	FRHITexture* DstRHI = PendingUI_RT.Swapchain.GetReference();
 	GraphBuilder.AddPass(
 		RDG_EVENT_NAME("DisplayXR_ReleaseSwapchain"),
 		ERDGPassFlags::NeverCull,
-		[Comp, DstRHI](FRHICommandListImmediate& RHICmdList)
+		[Comp, DstRHI, Layout](FRHICommandListImmediate& RHICmdList)
 		{
-			Comp->ReleaseImage_RenderThread(RHICmdList, DstRHI);
+			Comp->ReleaseImage_RenderThread(RHICmdList, DstRHI, Layout);
 		});
 	PendingUI_RT.Reset();
 }
@@ -1528,6 +1739,31 @@ static bool CopyAtlasToSwapchain(FDisplayXRCompositor* Comp, FRDGBuilder& GraphB
 	return true;
 }
 
+// The layout a frame was drawn with, for xrEndFrame: how many of its views
+// carry content (the frame's mode: 1 in 2D) and where each one is. Rects
+// are the view rects UE rendered (clipped as the copy clips them). Invalid
+// when the frame's mode is not known yet; the compositor then uses the live
+// config, as before.
+static FDisplayXRFrameLayout MakeFrameLayout(bool bHaveConfig, const FDisplayXRViewConfig& VC, const TArray<FIntRect>& Rects)
+{
+	FDisplayXRFrameLayout L;
+	if (!bHaveConfig)
+	{
+		return L;
+	}
+	const int32 N = FMath::Min3(VC.GetSubmittedViewCount(), Rects.Num(), DisplayXRMaxSubmittedViews);
+	for (int32 i = 0; i < N; ++i)
+	{
+		if (Rects[i].IsEmpty())
+		{
+			break;
+		}
+		L.Rects[i] = Rects[i];
+		L.NumViews = i + 1;
+	}
+	return L;
+}
+
 void FDisplayXRDevice::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FSceneViewFamily& InViewFamily)
 {
 	if (!Compositor.IsValid() || !Compositor->IsReady()) return;
@@ -1570,7 +1806,7 @@ void FDisplayXRDevice::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuild
 	// of the transition + xrReleaseSwapchainImage recorded here.
 	if (PendingUI_RT.IsValid())
 	{
-		Comp->ReleaseImage_RenderThread(GraphBuilder.RHICmdList, PendingUI_RT.Swapchain.GetReference());
+		Comp->ReleaseImage_RenderThread(GraphBuilder.RHICmdList, PendingUI_RT.Swapchain.GetReference(), PendingUI_RT.Layout);
 		PendingUI_RT.Reset();
 	}
 
@@ -1603,6 +1839,7 @@ void FDisplayXRDevice::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuild
 		}
 		AddClearRenderTargetPass(GraphBuilder, SrcRDG, FLinearColor::Transparent);
 
+		PendingUI_RT.Layout = MakeFrameLayout(RenderThreadFrameConfig->bSet, RenderThreadFrameConfig->VC, TileRects);
 		PendingUI_RT.Swapchain = DstRef;
 		PendingUI_RT.TileRects = MoveTemp(TileRects);
 		return;
@@ -1634,24 +1871,43 @@ void FDisplayXRDevice::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuild
 		}
 
 		FRHITexture* DstRHI = DstRef.GetReference();
+		const FDisplayXRFrameLayout Layout = MakeFrameLayout(RenderThreadFrameConfig->bSet, RenderThreadFrameConfig->VC, TileRects);
 		GraphBuilder.AddPass(
 			RDG_EVENT_NAME("DisplayXR_ReleaseSwapchain"),
 			ERDGPassFlags::NeverCull,
-			[Comp, DstRHI](FRHICommandListImmediate& RHICmdList)
+			[Comp, DstRHI, Layout](FRHICommandListImmediate& RHICmdList)
 			{
-				Comp->ReleaseImage_RenderThread(RHICmdList, DstRHI);
+				Comp->ReleaseImage_RenderThread(RHICmdList, DstRHI, Layout);
 			});
 		return;
 	}
+
+	// Zero-copy and IPC paths: UE drew the views where AdjustViewRect put
+	// them, in SrcTextureRHI.
+	TArray<FIntRect> ViewRects;
+	for (const FSceneView* View : InViewFamily.Views)
+	{
+		if (!View || ViewRects.Num() >= DisplayXRMaxSubmittedViews)
+		{
+			break;
+		}
+		FIntRect R = View->UnscaledViewRect;
+		if (SrcTextureRHI)
+		{
+			R.Clip(FIntRect(0, 0, SrcTextureRHI->GetSizeX(), SrcTextureRHI->GetSizeY()));
+		}
+		ViewRects.Add(R);
+	}
+	const FDisplayXRFrameLayout Layout = MakeFrameLayout(RenderThreadFrameConfig->bSet, RenderThreadFrameConfig->VC, ViewRects);
 
 	// Atlas capture is now runtime-owned (xrCaptureAtlasDXR, driven from
 	// FDisplayXRAtlasCapture::RequestCapture); no app-side RHI readback here.
 	GraphBuilder.AddPass(
 		RDG_EVENT_NAME("DisplayXR_ReleaseSwapchain"),
 		ERDGPassFlags::NeverCull,
-		[Comp, SrcTextureRHI](FRHICommandListImmediate& RHICmdList)
+		[Comp, SrcTextureRHI, Layout](FRHICommandListImmediate& RHICmdList)
 		{
-			Comp->ReleaseImage_RenderThread(RHICmdList, SrcTextureRHI);
+			Comp->ReleaseImage_RenderThread(RHICmdList, SrcTextureRHI, Layout);
 		});
 }
 
@@ -1662,6 +1918,17 @@ void FDisplayXRDevice::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuild
 void FDisplayXRDevice::SetupViewFamily(FSceneViewFamily& InViewFamily)
 {
 	if (!Session)
+	{
+		return;
+	}
+
+	// Scene captures (SceneCaptureUpdateDeferredCapturesInternal, inside the
+	// main family's BeginRenderingViewFamily) call this again with their own
+	// family, whose views already exist. The frame's view config belongs to
+	// the main family, which has no views yet here: re-reading it for a
+	// capture could hand the main family's xrEndFrame another frame's mode.
+	if (InViewFamily.Views.Num() > 0 && InViewFamily.Views[0]
+		&& (InViewFamily.Views[0]->bIsSceneCapture || InViewFamily.Views[0]->bIsReflectionCapture || InViewFamily.Views[0]->bIsPlanarReflection))
 	{
 		return;
 	}
@@ -1682,6 +1949,14 @@ void FDisplayXRDevice::SetupViewFamily(FSceneViewFamily& InViewFamily)
 	}
 
 	CachedViewConfig = Session->GetViewConfig();
+	// The render thread records each frame's layout for xrEndFrame from the
+	// mode the frame was drawn in, not the live one (FDisplayXRFrameLayout).
+	ENQUEUE_RENDER_COMMAND(DisplayXRFrameViewConfig)(
+		[Box = RenderThreadFrameConfig, VC = CachedViewConfig](FRHICommandListImmediate&)
+		{
+			Box->VC = VC;
+			Box->bSet = true;
+		});
 	ComputeViews();
 }
 

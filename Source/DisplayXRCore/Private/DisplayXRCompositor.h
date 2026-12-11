@@ -35,6 +35,23 @@
  */
 class FCompositorRunnable;
 
+/**
+ * The layout one frame was rendered with: how many of its views carry content
+ * (1 for a 2D frame) and where each sits in UE's atlas. The render thread
+ * records it from the frame's own view family and hands it over with the
+ * image; xrEndFrame declares it. The live view config cannot be used there:
+ * the compositor thread pumps the runtime's events, so a 2D/3D switch can
+ * land while a frame drawn in the old layout is still in flight, and that
+ * frame used to be submitted with the new mode's rects (3D to 2D showed the
+ * side-by-side atlas as one flat image for a frame).
+ */
+struct FDisplayXRFrameLayout
+{
+	int32 NumViews = 0;                        // 0: unknown, use the live config
+	FIntRect Rects[DisplayXRMaxSubmittedViews];
+	bool IsValid() const { return NumViews > 0; }
+};
+
 class FDisplayXRCompositor
 {
 	friend class FCompositorRunnable;
@@ -69,8 +86,10 @@ public:
 		return SwapchainImagesRHI.IsValidIndex(Index) ? SwapchainImagesRHI[Index] : FTextureRHIRef();
 	}
 
-	/** Render thread: release the acquired swapchain image and signal compositor to call xrEndFrame. */
-	void ReleaseImage_RenderThread(FRHICommandListImmediate& RHICmdList, FRHITexture* SwapchainTexture);
+	/** Render thread: release the acquired swapchain image and signal compositor to call xrEndFrame.
+	 *  Layout is the one the frame was rendered with (see FDisplayXRFrameLayout). */
+	void ReleaseImage_RenderThread(FRHICommandListImmediate& RHICmdList, FRHITexture* SwapchainTexture,
+		const FDisplayXRFrameLayout& Layout = FDisplayXRFrameLayout());
 
 	uint32 GetSwapchainWidth() const { return SwapchainWidth; }
 	uint32 GetSwapchainHeight() const { return SwapchainHeight; }
@@ -87,6 +106,11 @@ public:
 	 *  there, else a smaller-than-display window underfills the fixed slice
 	 *  (black band / shifted tile). Window-relative perspective is via Kooima. */
 	bool UsesArrayCopyPath() const { return bUseCopyPath; }
+
+	/** What UsesArrayCopyPath() will return once Init runs. Read from the
+	 *  environment (XRT_FORCE_MODE=ipc, DISPLAYXR_WORKSPACE_SESSION), so it is
+	 *  fixed for the process and known before the compositor exists. */
+	static bool WantsArrayCopyPath();
 
 	/** Texture-mode preview (#38): the woven output texture the runtime weaves
 	 *  into, wrapped for UE sampling. Invalid outside texture mode or before
@@ -200,6 +224,10 @@ private:
 	FEvent* EndFrameReadyEvent = nullptr;     // render → compositor (auto-reset)
 	TAtomic<uint32> AcquiredImageIndex{~0u};
 	TAtomic<bool> bImageAcquiredThisFrame{false};
+	// The released image's layout: written by ReleaseImage_RenderThread before
+	// it triggers EndFrameReadyEvent, read by the compositor thread after it.
+	FDisplayXRFrameLayout ReleasedLayout;
+	FCriticalSection ReleasedLayoutLock;
 	TAtomic<int64> LastPredictedDisplayTime{0};
 
 	// Frame stats

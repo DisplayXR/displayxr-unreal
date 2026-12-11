@@ -79,14 +79,13 @@ struct FDisplayXRViewConfig
 	int32 GetTileCount() const { return TileColumns * TileRows; }
 
 	/**
-	 * Views this plug-in submits to xrEndFrame for this mode: the tile count
-	 * clamped to DisplayXRMaxSubmittedViews.
+	 * Views that carry content in a frame of this mode: the tile count
+	 * clamped to DisplayXRMaxSubmittedViews, so 1 in a 1-tile (2D) mode.
 	 *
-	 * The lower bound of 1 is deliberate and is NOT the same as
-	 * GetDesiredNumberOfViews' floor of 2: in a 1-tile (2D) mode we submit a
-	 * single view, which the runtime accepts because we enable
-	 * XR_DXR_display_info and the active mode is itself 1-view (the
-	 * extension-scoped relaxation in the runtime's view-configuration model).
+	 * xrEndFrame always declares DisplayXRMaxSubmittedViews views (the
+	 * PRIMARY_STEREO count); in a 2D frame view 1 repeats view 0. Declaring a
+	 * single view is accepted only while a 1-view mode is active, and a 2D
+	 * frame can still be in flight after the runtime switched to 3D.
 	 */
 	int32 GetSubmittedViewCount() const
 	{
@@ -257,9 +256,12 @@ public:
 	 *  Returns false if ViewIndex is out of range. */
 	bool GetViewData(int32 ViewIndex, FVector& OutPos, FQuat& OutOrient, XrFovf& OutFov) const;
 
-	/** Request 2D or 3D display mode. Updates ViewConfig on success. Exported:
-	 *  the editor module calls this (via FDisplayXRPlatform's inline helper) to
-	 *  hand the panel back to 2D when a PIE session ends. */
+	/** Request the 2D or the 3D rendering mode (and the matching hardware
+	 *  state). Returns true when the request was sent. It does NOT change the
+	 *  view config: the runtime answers later with a rendering-mode-changed
+	 *  event (PumpEvents applies the new layout) or a request-denied event.
+	 *  Exported: the editor module calls this (via FDisplayXRPlatform's inline
+	 *  helper) to hand the panel back to 2D when a PIE session ends. */
 	DISPLAYXRCORE_API bool RequestDisplayMode(bool bMode3D);
 
 	/**
@@ -415,9 +417,10 @@ private:
 	 *  follow it: the mode whose modeIndex is PreferModeIndex if it is in the
 	 *  table, else the active one. Any thread. */
 	void RefreshRenderingModes(int32 PreferModeIndex, const TCHAR* Why);
-	/** After our own successful xrRequestDisplayModeDXR: take the layout from
-	 *  the cached table (the 3D or the 2D entry), not a hard-coded 2x1 grid. */
-	void UpdateViewConfigFromDisplayMode(bool bMode3D);
+	/** Runtimes without a mode table only: xrRequestDisplayModeDXR still
+	 *  switched the rendering mode there and no mode event follows, so the
+	 *  plug-in sets the old fixed layout itself (2x1 at half scale, or 1x1). */
+	void ApplyPreTableLayout(bool bMode3D);
 	/** Publish M's tile grid and view scale as the view config. Caller holds
 	 *  RenderingModeLock. */
 	void ApplyRenderingMode_Locked(const XrDisplayRenderingModeInfoDXR& M, const TCHAR* Why);
@@ -488,7 +491,13 @@ private:
 	// Function pointers (resolved via xrGetInstanceProcAddr)
 	PFN_xrGetInstanceProcAddr xrGetInstanceProcAddrFunc = nullptr;
 	PFN_xrRequestDisplayModeDXR xrRequestDisplayModeFunc = nullptr;
+	PFN_xrRequestDisplayRenderingModeDXR xrRequestDisplayRenderingModeFunc = nullptr;
 	PFN_xrEnumerateDisplayRenderingModesDXR xrEnumerateDisplayRenderingModesFunc = nullptr;
+	// The kind of the last RequestDisplayMode still waiting for the runtime's
+	// answer: -1 none, 0 2D, 1 3D. Set on the game thread, read and cleared on
+	// the compositor thread (PumpEvents), so one request gets one answer even
+	// when it sent two calls (rendering mode + hardware state).
+	TAtomic<int32> PendingModeRequest{-1};
 	PFN_xrCaptureAtlasDXR xrCaptureAtlasFunc = nullptr;
 	// Cached for the compositor-thread event pump (resolved lazily in PumpEvents).
 	PFN_xrPollEvent xrPollEventFunc = nullptr;
@@ -510,6 +519,9 @@ private:
 	// thread (PumpEvents) can both write it. Readers stay lock-free.
 	TArray<XrDisplayRenderingModeInfoDXR> RenderingModes;
 	mutable FCriticalSection RenderingModeLock;
+	// modeIndex of the mode whose layout is applied now (ApplyRenderingMode_Locked),
+	// INDEX_NONE before the first. Guarded by RenderingModeLock.
+	int32 AppliedModeIndex = INDEX_NONE;
 
 	// View config (updated on display mode change)
 	FDisplayXRViewConfig ViewConfigBuffer[2];
