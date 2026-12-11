@@ -13,6 +13,7 @@
 #endif
 
 #include "DisplayXRPlatform.h"
+#include "DisplayXREvents.h"
 #include "Native/dxr_pose_math.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
@@ -979,6 +980,7 @@ void FDisplayXRSession::ApplyRenderingMode_Locked(const XrDisplayRenderingModeIn
 		VC.DisplayPixelH = (int32)(M.viewHeightPixels / M.viewScaleY);
 	}
 	ViewConfigReadIndex.Store(WriteIdx);
+	AppliedModeIndex = (int32)M.modeIndex;
 
 	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s — mode %u '%s' (%s): %dx%d tiles, scale %.2fx%.2f, display %dx%d px"),
 		Why, M.modeIndex, ANSI_TO_TCHAR(M.modeName), M.hardwareDisplay3D ? TEXT("3D") : TEXT("2D"),
@@ -1110,6 +1112,8 @@ bool FDisplayXRSession::CreateSession()
 	// Resolve extension function pointers
 	xrGetInstanceProcAddrFunc(Instance, "xrRequestDisplayModeDXR",
 		(PFN_xrVoidFunction*)&xrRequestDisplayModeFunc);
+	xrGetInstanceProcAddrFunc(Instance, "xrRequestDisplayRenderingModeDXR",
+		(PFN_xrVoidFunction*)&xrRequestDisplayRenderingModeFunc);
 	xrGetInstanceProcAddrFunc(Instance, "xrEnumerateDisplayRenderingModesDXR",
 		(PFN_xrVoidFunction*)&xrEnumerateDisplayRenderingModesFunc);
 	xrGetInstanceProcAddrFunc(Instance, "xrCaptureAtlasDXR",
@@ -1468,21 +1472,10 @@ void FDisplayXRSession::LocateViews()
 	}
 }
 
-void FDisplayXRSession::UpdateViewConfigFromDisplayMode(bool bMode3D)
+void FDisplayXRSession::ApplyPreTableLayout(bool bMode3D)
 {
-	FScopeLock Lock(&RenderingModeLock);
-
-	// The layout of the requested kind as the runtime enumerated it. Mode 1's
-	// 3D kind is a per-driver setting (ADR-065): 2x1 at half scale, a 2x2
-	// grid, ... so it is never assumed. The runtime's rendering-mode event
-	// follows and re-reads the table (PumpEvents).
-	if (const XrDisplayRenderingModeInfoDXR* M = FindModeForKind(RenderingModes, bMode3D))
-	{
-		ApplyRenderingMode_Locked(*M, bMode3D ? TEXT("Requested 3D") : TEXT("Requested 2D"));
-		return;
-	}
-
-	// No mode table (enumeration unavailable): the pre-ADR-065 defaults.
+	// Caller holds RenderingModeLock. Only reached when the runtime has no mode
+	// table (no xrEnumerateDisplayRenderingModesDXR), so the pre-ADR-065 defaults.
 	const int32 ReadIdx = ViewConfigReadIndex.Load();
 	const FDisplayXRViewConfig& Current = ViewConfigBuffer[ReadIdx];
 
@@ -1546,19 +1539,103 @@ bool FDisplayXRSession::GetViewData(int32 ViewIndex, FVector& OutPos, FQuat& Out
 
 bool FDisplayXRSession::RequestDisplayMode(bool bMode3D)
 {
-	if (xrRequestDisplayModeFunc && Session != XR_NULL_HANDLE)
+	if (Session == XR_NULL_HANDLE)
 	{
-		XrDisplayModeDXR Mode = bMode3D ? XR_DISPLAY_MODE_3D_DXR : XR_DISPLAY_MODE_2D_DXR;
-		XrResult Result = xrRequestDisplayModeFunc(Session, Mode);
-		if (XR_SUCCEEDED(Result))
+		return false;
+	}
+	const TCHAR* Kind = bMode3D ? TEXT("3D") : TEXT("2D");
+
+	// Both calls only forward the request: the runtime returns XR_SUCCESS at
+	// call time and answers later with XrEventDataRenderingModeChangedDXR (the
+	// layout follows it in PumpEvents) or XrEventDataDisplayModeRequestDeniedDXR
+	// (XR_DXR_display_info v17). So the view config is never touched here.
+	int32 ModeIndex = -1;
+	bool bHaveTable = false;
+	bool bAlreadyActive = false;
+	{
+		FScopeLock Lock(&RenderingModeLock);
+		bHaveTable = RenderingModes.Num() > 0;
+		if (const XrDisplayRenderingModeInfoDXR* M = FindModeForKind(RenderingModes, bMode3D))
 		{
-			UpdateViewConfigFromDisplayMode(bMode3D);
-			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: Display mode set to %s"),
-				bMode3D ? TEXT("3D") : TEXT("2D"));
-			return true;
+			ModeIndex = (int32)M->modeIndex;
+			// Only when nothing is in flight: after a 3D request that has not
+			// been answered yet, a 2D request must still go out, or the 3D
+			// switch would land after it and win.
+			bAlreadyActive = ModeIndex == AppliedModeIndex && PendingModeRequest.Load() < 0;
 		}
 	}
-	return false;
+
+	if (!bHaveTable)
+	{
+		// Runtime without a mode table: xrRequestDisplayModeDXR is still the
+		// mode switch there, and no mode event follows (the old behaviour).
+		if (!xrRequestDisplayModeFunc)
+		{
+			return false;
+		}
+		const XrResult Result = xrRequestDisplayModeFunc(Session, bMode3D ? XR_DISPLAY_MODE_3D_DXR : XR_DISPLAY_MODE_2D_DXR);
+		if (!XR_SUCCEEDED(Result))
+		{
+			UE_LOG(LogDisplayXRSession, Warning, TEXT("DisplayXR Session: %s request failed (%d)"), Kind, (int)Result);
+			return false;
+		}
+		{
+			FScopeLock Lock(&RenderingModeLock);
+			ApplyPreTableLayout(bMode3D);
+		}
+		UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s requested (runtime without a mode table: fixed layout applied)"), Kind);
+		// No event follows on such a runtime: the switch is the answer.
+		UDisplayXREventsSubsystem::BroadcastDisplayModeChanged(bMode3D);
+		return true;
+	}
+
+	if (bAlreadyActive)
+	{
+		// The runtime sends a mode-changed event only for an actual change, so
+		// a request for the current mode would get no answer. Answer it here,
+		// and still send the hardware state below in case the lens differs.
+		// Nothing is left pending: this request has had its answer.
+		PendingModeRequest.Store(-1);
+		UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s requested: rendering mode %d is already active"), Kind, ModeIndex);
+		UDisplayXREventsSubsystem::BroadcastDisplayModeChanged(bMode3D);
+		if (xrRequestDisplayModeFunc)
+		{
+			xrRequestDisplayModeFunc(Session, bMode3D ? XR_DISPLAY_MODE_3D_DXR : XR_DISPLAY_MODE_2D_DXR);
+		}
+		return true;
+	}
+
+	bool bSent = false;
+	PendingModeRequest.Store(bMode3D ? 1 : 0);
+
+	// 1. The rendering mode of that kind: layout, view count and the default
+	//    hardware state. This is what turns the game's content 2D or 3D.
+	if (ModeIndex >= 0 && xrRequestDisplayRenderingModeFunc)
+	{
+		const XrResult Result = xrRequestDisplayRenderingModeFunc(Session, (uint32_t)ModeIndex);
+		UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s requested: rendering mode %d (%d); waiting for the runtime's answer"),
+			Kind, ModeIndex, (int)Result);
+		bSent |= XR_SUCCEEDED(Result);
+	}
+	else
+	{
+		UE_LOG(LogDisplayXRSession, Warning, TEXT("DisplayXR Session: %s requested, but the runtime lists no %s rendering mode%s; only the display hardware is switched"),
+			Kind, Kind, xrRequestDisplayRenderingModeFunc ? TEXT("") : TEXT(" request function"));
+	}
+
+	// 2. The hardware state as well (the lens), as the Unity plug-in does by
+	//    default. Sent after the mode request, whose default it then confirms.
+	if (xrRequestDisplayModeFunc)
+	{
+		const XrResult Result = xrRequestDisplayModeFunc(Session, bMode3D ? XR_DISPLAY_MODE_3D_DXR : XR_DISPLAY_MODE_2D_DXR);
+		bSent |= XR_SUCCEEDED(Result);
+	}
+
+	if (!bSent)
+	{
+		PendingModeRequest.Store(-1);
+	}
+	return bSent;
 }
 
 bool FDisplayXRSession::CaptureAtlas(const FString& PathPrefixUtf8, bool bProjectionOnly)
@@ -1790,6 +1867,8 @@ bool FDisplayXRSession::CreateSessionWithGraphics(void* D3DDevice, void* Command
 	// Resolve extension function pointers
 	xrGetInstanceProcAddrFunc(Instance, "xrRequestDisplayModeDXR",
 		(PFN_xrVoidFunction*)&xrRequestDisplayModeFunc);
+	xrGetInstanceProcAddrFunc(Instance, "xrRequestDisplayRenderingModeDXR",
+		(PFN_xrVoidFunction*)&xrRequestDisplayRenderingModeFunc);
 	xrGetInstanceProcAddrFunc(Instance, "xrEnumerateDisplayRenderingModesDXR",
 		(PFN_xrVoidFunction*)&xrEnumerateDisplayRenderingModesFunc);
 	xrGetInstanceProcAddrFunc(Instance, "xrCaptureAtlasDXR",
@@ -2026,6 +2105,56 @@ void FDisplayXRSession::PumpEvents()
 			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: rendering mode changed %u -> %u"),
 				RM->previousModeIndex, RM->currentModeIndex);
 			RefreshRenderingModes((int32)RM->currentModeIndex, TEXT("Following the runtime's mode change"));
+
+			// Tell the game (any 2D/3D change, its own request or not).
+			bool bKnown = false;
+			bool bNow3D = false;
+			{
+				FScopeLock Lock(&RenderingModeLock);
+				if (const XrDisplayRenderingModeInfoDXR* M = FindModeByIndex(RenderingModes, (int32)RM->currentModeIndex))
+				{
+					bKnown = true;
+					bNow3D = M->hardwareDisplay3D && M->viewCount >= 2;
+				}
+			}
+			if (bKnown)
+			{
+				// CompareExchange: a request the game makes meanwhile stays pending.
+				int32 Answered = bNow3D ? 1 : 0;
+				PendingModeRequest.CompareExchange(Answered, -1);
+				UDisplayXREventsSubsystem::BroadcastDisplayModeChanged(bNow3D);
+			}
+		}
+		else if (EventData.type == (XrStructureType)XR_TYPE_EVENT_DATA_DISPLAY_MODE_REQUEST_DENIED_DXR)
+		{
+			// The only answer a denied request gets (v17): the runtime does not
+			// queue it for later. One RequestDisplayMode can send two calls and
+			// so get two denials, and an earlier request's denial can arrive
+			// after the game has asked again. The kind comes from the event
+			// itself, and the game hears only about the request still pending
+			// (the latest), once.
+			const auto* DE = (const XrEventDataDisplayModeRequestDeniedDXR*)&EventData;
+			const EDisplayXRModeDenialReason Reason = UDisplayXREventsSubsystem::ReasonFromRuntime((int32)DE->reason);
+			UE_LOG(LogDisplayXRSession, Warning, TEXT("DisplayXR Session: display mode request denied: %s (mode %d, hardware %d)"),
+				*UEnum::GetValueAsString(Reason), (int32)DE->requestedModeIndex, DE->requestedHardware3D);
+			int32 DeniedKind = -1;
+			if (DE->requestedHardware3D >= 0)
+			{
+				DeniedKind = DE->requestedHardware3D != 0 ? 1 : 0;
+			}
+			else if (DE->requestedModeIndex != XR_DISPLAY_MODE_INDEX_NONE_DXR)
+			{
+				FScopeLock Lock(&RenderingModeLock);
+				if (const XrDisplayRenderingModeInfoDXR* M = FindModeByIndex(RenderingModes, (int32)DE->requestedModeIndex))
+				{
+					DeniedKind = (M->hardwareDisplay3D && M->viewCount >= 2) ? 1 : 0;
+				}
+			}
+			int32 Expected = DeniedKind;
+			if (DeniedKind >= 0 && PendingModeRequest.CompareExchange(Expected, -1))
+			{
+				UDisplayXREventsSubsystem::BroadcastDisplayModeRequestDenied(DeniedKind == 1, Reason);
+			}
 		}
 		else if (EventData.type == (XrStructureType)XR_TYPE_EVENT_DATA_HARDWARE_DISPLAY_STATE_CHANGED_DXR)
 		{
@@ -2040,6 +2169,9 @@ void FDisplayXRSession::PumpEvents()
 			const auto* HS = (const XrEventDataHardwareDisplayStateChangedDXR*)&EventData;
 			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: display hardware is now in %s (the tile layout follows the rendering mode, not this)"),
 				HS->hardwareDisplay3D ? TEXT("3D") : TEXT("2D"));
+			// The hardware part of our own request took: nothing is pending.
+			int32 Answered = HS->hardwareDisplay3D ? 1 : 0;
+			PendingModeRequest.CompareExchange(Answered, -1);
 		}
 		EventData = {XR_TYPE_EVENT_DATA_BUFFER};
 	}

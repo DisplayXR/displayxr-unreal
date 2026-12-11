@@ -72,7 +72,7 @@ If eye tracking is working you'll also see the 3D display switch to 3D mode and 
 
 - **`Failed to initialize session`** — runtime not installed or not the active OpenXR runtime. Re-verify step 1.
 - **Game builds but renders in 2D** — `DisplayXRCore` HMD plugin priority didn't win. Check that `OpenXRHMD` isn't being forced active in `Engine/Config/DefaultEngine.ini`.
-- **Everything loads but the 3D display stays in 2D mode** — call `RequestDisplayMode(true)` via Blueprint or ensure a `DisplayXR Camera` / `DisplayXR Display` component is in the scene and active.
+- **Everything loads but the 3D display stays in 2D mode** — call `RequestDisplayMode(true)` via Blueprint or ensure a `DisplayXR Camera` / `DisplayXR Display` component is in the scene and active. `RequestDisplayMode` only sends the request; bind `OnDisplayModeChanged` and `OnDisplayModeRequestDenied` on the DisplayXR Events subsystem to see the runtime's answer (a denial says why, for example that the shell owns the display).
 - **Mac build fails with `OpenXRHMD module not found`** — you have a stale `.uplugin`. Current `DisplayXR.uplugin` depends only on `XRBase`, not `OpenXR`. Pull latest.
 
 For packaging, rig tuning, and architecture background, see the [documentation index](./README.md).

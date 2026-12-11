@@ -131,6 +131,8 @@ FDisplayXRPlatform::RequestEyeTrackingMode(bManual);
 
 `FDisplayXRPlatform` routes to the active session. If no session is live (e.g. runtime not installed), calls no-op and return defaults — the game still runs in 2D.
 
+`RequestDisplayMode` only sends the request: it asks the runtime for the rendering mode of that kind (`xrRequestDisplayRenderingModeDXR`) and the matching hardware state (`xrRequestDisplayModeDXR`), and returns `true` when they were sent. The view config is not changed there. The runtime answers later: `XrEventDataRenderingModeChangedDXR` (the session applies the new layout in `PumpEvents`) or `XrEventDataDisplayModeRequestDeniedDXR` (for example when the shell or another app owns the display). Both reach the game on the game thread through `UDisplayXREventsSubsystem` (`OnDisplayModeChanged`, `OnDisplayModeRequestDenied`). On a runtime without a mode table, `xrRequestDisplayModeDXR` is still the mode switch, so the plug-in applies the old fixed layout itself.
+
 ## The runtime owns the view math
 
 The plugin computes **no** Kooima math. It chains an `XrDisplayRigDXR` /
