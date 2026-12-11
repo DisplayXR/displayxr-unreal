@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Added
 - **Camera-centric rig: depth can stay constant as the convergence distance changes (#90).** New `UDisplayXRCamera::bScaleDepthWithConvergence` (off by default, so existing levels keep their look). The camera rig's depth gain is `metersToVirtual × InvConvergenceDistance × N` (`XR_DXR_view_rig` §3, N = nominal viewing distance). The plug-in always sent `metersToVirtual = 1`, so depth and head-motion parallax faded as the convergence plane moved away: about 10× less at 10 m than at 1 m. With the option on, it sends `1 / (InvConvergenceDistance × N)`, giving the physical display's depth at any convergence distance. The nominal eye then sits `metersToVirtual ×` its height above the camera, so a far convergence looks down at the true viewing angle. Hand joints on a pre-spec-4 runtime follow the same scale. Rig-frame joints and controllers are unaffected, because the runtime maps them through the glass at finite convergence. Docs: `Docs/DisplayXR/DisplayRigSetup.md`.
 
+### Fixed
+- **No crash at exit when `xrGetSystem` fails at start (#98).** The instance is destroyed before the runtime is unloaded, and `Shutdown` no longer calls into an unloaded runtime.
+
 ## [0.12.1] - 2026-11-23
 
 ### Fixed
