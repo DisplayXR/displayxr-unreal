@@ -128,6 +128,19 @@ bool FDisplayXRSession::Initialize()
 
 void FDisplayXRSession::Shutdown()
 {
+	// Runtime already unloaded (a failed Initialize): nothing can be called
+	// into it, so only forget the handles (#98).
+	if (!xrGetInstanceProcAddrFunc)
+	{
+		ViewSpace = XR_NULL_HANDLE;
+		Session = XR_NULL_HANDLE;
+		Instance = XR_NULL_HANDLE;
+		UnloadOpenXRLoader();
+		bActive = false;
+		bSessionRunning.Store(false);
+		return;
+	}
+
 	// Destroy in REVERSE creation order: spaces are children of the session, so
 	// the session must outlive them. xrDestroySession frees all child spaces, so
 	// destroying the session FIRST and then calling xrDestroySpace(ViewSpace)
@@ -784,10 +797,21 @@ bool FDisplayXRSession::CreateInstance()
 
 	XrSystemGetInfo SystemGetInfo = {XR_TYPE_SYSTEM_GET_INFO};
 	SystemGetInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
-	Result = xrGetSystemFunc(Instance, &SystemGetInfo, &SystemId);
+	Result = xrGetSystemFunc ? xrGetSystemFunc(Instance, &SystemGetInfo, &SystemId) : XR_ERROR_FUNCTION_UNSUPPORTED;
 	if (!XR_SUCCEEDED(Result))
 	{
 		UE_LOG(LogDisplayXRSession, Error, TEXT("DisplayXR Session: xrGetSystem failed (%d)"), (int)Result);
+		// The caller unloads the runtime next, so destroy the instance now: a
+		// handle left behind would be torn down at exit through a null
+		// xrGetInstanceProcAddr (#98).
+		PFN_xrDestroyInstance xrDestroyInstanceFunc = nullptr;
+		xrGetInstanceProcAddrFunc(Instance, "xrDestroyInstance", (PFN_xrVoidFunction*)&xrDestroyInstanceFunc);
+		if (xrDestroyInstanceFunc)
+		{
+			xrDestroyInstanceFunc(Instance);
+		}
+		Instance = XR_NULL_HANDLE;
+		SystemId = XR_NULL_SYSTEM_ID;
 		return false;
 	}
 
