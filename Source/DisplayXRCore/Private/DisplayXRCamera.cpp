@@ -69,13 +69,6 @@ void UDisplayXRCamera::BuildTunables(FDisplayXRTunables& T)
 		return;
 	}
 
-	// Cache FOV on first use to avoid XR feedback loop
-	if (!bFOVCached)
-	{
-		CachedFOV = Camera->FieldOfView;
-		bFOVCached = true;
-	}
-
 	T.IpdFactor = IpdFactor;
 	T.ParallaxFactor = ParallaxFactor;
 	T.InvConvergenceDistance = InvConvergenceDistance;
@@ -83,7 +76,9 @@ void UDisplayXRCamera::BuildTunables(FDisplayXRTunables& T)
 	// The rig's owner need not be a pawn (view target may be any actor); the
 	// aspect-ratio axis constraint belongs to the local player that renders.
 	const UWorld* World = GetWorld();
-	T.FovOverride = ComputeVerticalFov(Camera, CachedFOV, World ? World->GetFirstPlayerController() : nullptr);
+	// Read every frame, so zoom and FOV animation reach the 3D view (#100). The
+	// plug-in never writes the camera FOV, so there is no feedback loop.
+	T.FovOverride = ComputeVerticalFov(Camera, Camera->FieldOfView, World ? World->GetFirstPlayerController() : nullptr);
 	T.NearZ = Camera->OrthoNearClipPlane > 0.0f ? Camera->OrthoNearClipPlane * 0.01f : 0.1f;
 	T.FarZ = 10000.0f;
 	T.bCameraCentric = true;
