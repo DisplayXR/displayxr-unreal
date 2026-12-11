@@ -71,6 +71,14 @@ Output lands in `Packages/DisplayXR_<version>/`. Drop the packaged plugin into y
 
 For per-project builds, use UAT directly (see `Scripts/PackageApp.py` for a reference invocation).
 
+### App manifest (launcher listing)
+
+DisplayXR workspace controllers such as the DisplayXR Shell list an app through its `.displayxr.json` manifest ([spec](https://github.com/DisplayXR/displayxr-runtime/blob/main/docs/specs/runtime/displayxr-app-manifest.md)). Set it in **Project Settings → Plugins → DisplayXR Manifest**. The values are saved in `Config/DefaultEditor.ini` and the icons are exported to `Config/DisplayXR/`. Commit both.
+
+Every Win64 package (editor Package Project or RunUAT BuildCookRun) then contains `<Project>/Binaries/Win64/<Exe>.displayxr.json` next to the game exe. Point launchers and installers at that exe, not at the launcher exe at the package root.
+
+The Shell scans only fixed folders. To list a build that lives anywhere else, register it once: `python Scripts/RegisterApp.py <packaged folder>` writes a copy with `exe_path` to `%LOCALAPPDATA%\DisplayXR\apps\`. `Scripts/PackageApp.py` does this automatically when *Register With DisplayXR* is on (off by default).
+
 ## Documentation
 
 In-depth docs live in [Docs/DisplayXR/](Docs/DisplayXR/):

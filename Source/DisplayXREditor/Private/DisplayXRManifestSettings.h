@@ -31,10 +31,11 @@ enum class EDisplayXRStereoLayout : uint8
  * workspace controllers (the DisplayXR Shell is the reference; third-party
  * verticals/kiosks/OEM-branded controllers may also play this role).
  *
- * On change, the editor writes the resolved values to
- * <Project>/Saved/Config/DisplayXRManifest.json, exporting any Icon textures to
- * PNGs alongside it. Scripts/PackageApp.py reads that file post-stage and emits
- * the launcher-discoverable manifest(s).
+ * The values live in Config/DefaultEditor.ini. Every Win64 game build turns
+ * them into "<exe>.displayxr.json" next to the packaged executable
+ * (DisplayXRCore.Build.cs), so a normal package needs no extra step. UBT cannot
+ * read textures, so the editor exports the Icon / Icon3D textures to
+ * Config/DisplayXR/Icon.png and Icon3D.png; commit those PNGs with the ini.
  */
 UCLASS(config = Editor, defaultconfig, meta = (DisplayName = "DisplayXR Manifest"))
 class UDisplayXRManifestSettings : public UDeveloperSettings
@@ -60,11 +61,11 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "DisplayXR Manifest", meta = (MultiLine = true))
 	FString Description;
 
-	/** 2D tile icon (PNG, 512x512 recommended). Leave empty for text-only tile. */
+	/** 2D tile icon (PNG, 512x512 recommended). Leave empty for text-only tile. Exported to Config/DisplayXR/Icon.png for the build. */
 	UPROPERTY(EditAnywhere, Config, Category = "DisplayXR Manifest", meta = (AllowedClasses = "/Script/Engine.Texture2D"))
 	TSoftObjectPtr<UTexture2D> Icon;
 
-	/** Stereoscopic tile icon (1024x512 recommended for sbs). Enables 3D tile in launcher. */
+	/** Stereoscopic tile icon (1024x512 recommended for sbs). Enables 3D tile in launcher; needs Icon too. Exported to Config/DisplayXR/Icon3D.png for the build. */
 	UPROPERTY(EditAnywhere, Config, Category = "DisplayXR Manifest", meta = (AllowedClasses = "/Script/Engine.Texture2D"))
 	TSoftObjectPtr<UTexture2D> Icon3D;
 
@@ -73,20 +74,24 @@ public:
 	EDisplayXRStereoLayout Icon3DLayout = EDisplayXRStereoLayout::SbsLr;
 
 	/**
-	 * When ON, the staging script also writes a registered manifest to
+	 * When ON, Scripts/PackageApp.py also registers the packaged build in
 	 * %LOCALAPPDATA%\DisplayXR\apps\ so DisplayXR-compatible workspace controllers
-	 * (including the DisplayXR Shell) discover this build without it living under
-	 * Program Files.
+	 * (including the DisplayXR Shell) list it wherever it lives. Every package
+	 * carries the manifest next to its exe either way; to register any other
+	 * package (e.g. one made with Package Project), run Scripts/RegisterApp.py.
 	 */
 	UPROPERTY(EditAnywhere, Config, Category = "DisplayXR Manifest")
 	bool bRegisterWithDisplayXR = false;
 
-	/** Manual export trigger — re-writes the resolved manifest JSON and icon PNGs. */
-	UFUNCTION(CallInEditor, Category = "DisplayXR Manifest", meta = (DisplayName = "Export Manifest Now"))
-	void ExportManifestNow();
+	/** Re-exports the icon PNGs the build packages, e.g. after a texture was reimported. */
+	UFUNCTION(CallInEditor, Category = "DisplayXR Manifest", meta = (DisplayName = "Export Icons Now"))
+	void ExportIconsNow();
 
-	/** Shared write path. bShowToast=true surfaces the icon-mismatch warning as a Slate toast. */
-	void WriteResolvedManifest(bool bShowToast);
+	/**
+	 * Writes Config/DisplayXR/Icon.png and Icon3D.png from the icon textures when
+	 * their content changed. bRemoveUnset deletes the PNG of an icon that is not set.
+	 */
+	void ExportIcons(bool bRemoveUnset) const;
 
 	//~ UDeveloperSettings
 #if WITH_EDITOR
@@ -94,12 +99,6 @@ public:
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 #endif
 
-	/** Resolves AppName, falling back to the UE project name when empty. */
-	FString GetEffectiveName() const;
-
-	/** Where the editor writes the resolved manifest for the staging script to read. */
-	static FString GetResolvedManifestPath();
-
-	/** Subdir (sibling to the resolved manifest) for exported icon PNGs. */
-	static FString GetExportedIconDir();
+	/** Folder of the exported icon PNGs (tracked; DisplayXRCore.Build.cs reads it). */
+	static FString GetIconExportDir();
 };

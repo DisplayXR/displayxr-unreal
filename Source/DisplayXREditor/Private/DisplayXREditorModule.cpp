@@ -8,6 +8,7 @@
 #include "DisplayXRCamera.h"
 #include "DisplayXRDisplay.h"
 #include "DisplayXRRigVisualizers.h"
+#include "DisplayXRManifestSettings.h"
 #include "Editor.h"
 #include "Editor/UnrealEdEngine.h"
 #include "UnrealEdGlobals.h"
@@ -53,6 +54,14 @@ void FDisplayXREditorModule::StartupModule()
 	{
 		GUnrealEd->RegisterComponentVisualizer(UDisplayXRCamera::StaticClass()->GetFName(), MakeShared<FDisplayXRCameraVisualizer>());
 		GUnrealEd->RegisterComponentVisualizer(UDisplayXRDisplay::StaticClass()->GetFName(), MakeShared<FDisplayXRDisplayVisualizer>());
+	}
+
+	// The game build packages the manifest icons from Config/DisplayXR/*.png.
+	// Bring those in step with the icon textures (a reimported texture, or a
+	// project whose icons were never exported there).
+	if (GIsEditor && !IsRunningCommandlet())
+	{
+		GetDefault<UDisplayXRManifestSettings>()->ExportIcons(/*bRemoveUnset=*/false);
 	}
 
 	UE_LOG(LogDisplayXREditor, Log, TEXT("DisplayXR: Editor module started (in-tab weaved preview on Play)"));
