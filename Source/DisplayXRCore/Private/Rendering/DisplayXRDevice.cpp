@@ -83,23 +83,30 @@ static TAutoConsoleVariable<int32> CVarDisplayXROpenOnDisplay(
 
 #include "Misc/ConfigCacheIni.h"
 
-// r.DisplayXR.OpenOnDisplay, also as the project's ini sets it: at PostConfigInit
-// (SeedGameWindowPosition) the [SystemSettings] / [ConsoleVariables] values
-// have not been applied to console variables yet.
 static bool IsOpenOnDisplayOn()
 {
-	if (CVarDisplayXROpenOnDisplay.GetValueOnAnyThread() == 0)
+	return CVarDisplayXROpenOnDisplay.GetValueOnAnyThread() != 0;
+}
+
+// r.DisplayXR.OpenOnDisplay at PostConfigInit (SeedGameWindowPosition): the
+// project's [ConsoleVariables] / [SystemSettings] values are not applied to
+// console variables yet, so read them here, [ConsoleVariables] first: UE
+// applies it after [SystemSettings], so it wins. From the first frame on the
+// console variable alone decides.
+static bool IsOpenOnDisplayOnAtStartup()
+{
+	if (!IsOpenOnDisplayOn())
 	{
 		return false;
 	}
 	if (GConfig)
 	{
-		for (const TCHAR* Section : {TEXT("SystemSettings"), TEXT("ConsoleVariables")})
+		for (const TCHAR* Section : {TEXT("ConsoleVariables"), TEXT("SystemSettings")})
 		{
 			FString Value;
-			if (GConfig->GetString(Section, TEXT("r.DisplayXR.OpenOnDisplay"), Value, GEngineIni) && FCString::Atoi(*Value) == 0)
+			if (GConfig->GetString(Section, TEXT("r.DisplayXR.OpenOnDisplay"), Value, GEngineIni))
 			{
-				return false;
+				return FCString::Atoi(*Value) != 0;
 			}
 		}
 	}
@@ -554,7 +561,7 @@ void FDisplayXRDevice::SeedGameWindowPosition()
 	// the HMD monitor (GetHMDMonitorInfo), so it flashed on the primary first.
 	// -WinX/-WinY are the only position CreateGameWindow takes, so seed them
 	// with the panel origin before it runs. A game's own -WinX/-WinY win.
-	if (GIsEditor || IsRunningCommandlet() || !IsOpenOnDisplayOn() || !IsProcessPerMonitorDpiAware())
+	if (GIsEditor || IsRunningCommandlet() || !IsOpenOnDisplayOnAtStartup() || !IsProcessPerMonitorDpiAware())
 	{
 		return;
 	}
