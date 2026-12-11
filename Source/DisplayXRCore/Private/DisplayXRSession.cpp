@@ -21,6 +21,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "HAL/IConsoleManager.h"
+#include "Async/Async.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogDisplayXRSession, Log, All);
 
@@ -179,6 +180,34 @@ void FDisplayXRSession::DestroySession()
 
 void FDisplayXRSession::Shutdown()
 {
+	// An instance recreate still running (BeginInstanceRecreate) holds no
+	// reference to this object, but it is inside the runtime. Wait for it a
+	// little; if it is still running, keep the runtime loaded rather than
+	// unload it under that call (the process is going away).
+	if (InstanceRecreate.IsValid())
+	{
+		if (InstanceRecreate.WaitFor(FTimespan::FromSeconds(3.0)))
+		{
+			const FCreatedInstance Created = InstanceRecreate.Consume();
+			PFN_xrDestroyInstance xrDestroyInstanceFunc = nullptr;
+			if (Created.Instance != XR_NULL_HANDLE && xrGetInstanceProcAddrFunc)
+			{
+				xrGetInstanceProcAddrFunc(Created.Instance, "xrDestroyInstance", (PFN_xrVoidFunction*)&xrDestroyInstanceFunc);
+			}
+			if (xrDestroyInstanceFunc)
+			{
+				xrDestroyInstanceFunc(Created.Instance);
+			}
+		}
+		else
+		{
+			UE_LOG(LogDisplayXRSession, Warning,
+				TEXT("DisplayXR Session: a new runtime instance is still being created at shutdown; the runtime stays loaded"));
+			InstanceRecreate.Reset();
+			LoaderHandle = nullptr;
+		}
+	}
+
 	// Runtime already unloaded (a failed Initialize): nothing can be called
 	// into it, so only forget the handles (#98).
 	if (!xrGetInstanceProcAddrFunc)
@@ -592,15 +621,15 @@ void FDisplayXRSession::UnloadOpenXRLoader()
 // Instance + Session
 // =============================================================================
 
-bool FDisplayXRSession::IsInstanceExtensionSupported(const char* Name) const
+bool FDisplayXRSession::IsInstanceExtensionSupported(PFN_xrGetInstanceProcAddr GetProcAddr, const char* Name)
 {
-	return GetInstanceExtensionVersion(Name) != 0;
+	return GetInstanceExtensionVersion(GetProcAddr, Name) != 0;
 }
 
-uint32 FDisplayXRSession::GetInstanceExtensionVersion(const char* Name) const
+uint32 FDisplayXRSession::GetInstanceExtensionVersion(PFN_xrGetInstanceProcAddr GetProcAddr, const char* Name)
 {
 	PFN_xrEnumerateInstanceExtensionProperties EnumFunc = nullptr;
-	xrGetInstanceProcAddrFunc(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties",
+	GetProcAddr(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties",
 		(PFN_xrVoidFunction*)&EnumFunc);
 	if (!EnumFunc)
 	{
@@ -638,8 +667,34 @@ uint32 FDisplayXRSession::GetInstanceExtensionVersion(const char* Name) const
 
 bool FDisplayXRSession::CreateInstance()
 {
+	FCreatedInstance Created;
+	if (!CreateInstanceAndSystem(xrGetInstanceProcAddrFunc, Created))
+	{
+		return false;
+	}
+	AdoptInstance(Created);
+	return true;
+}
+
+void FDisplayXRSession::AdoptInstance(const FCreatedInstance& Created)
+{
+	Instance = Created.Instance;
+	SystemId = Created.SystemId;
+	ViewRigExtensionVersion = Created.ViewRigExtensionVersion;
+	bHasViewRig = Created.bHasViewRig;
+	bHasDisplayZones = Created.bHasDisplayZones;
+	bHasHandTracking = Created.bHasHandTracking;
+	bHasStylusInteraction = Created.bHasStylusInteraction;
+
+	// Actions and suggested bindings are per instance and must exist before the
+	// first xrAttachSessionActionSets.
+	Controllers->OnInstanceCreated(Instance, xrGetInstanceProcAddrFunc, bHasStylusInteraction);
+}
+
+bool FDisplayXRSession::CreateInstanceAndSystem(PFN_xrGetInstanceProcAddr GetProcAddr, FCreatedInstance& Out)
+{
 	PFN_xrCreateInstance xrCreateInstanceFunc = nullptr;
-	xrGetInstanceProcAddrFunc(XR_NULL_HANDLE, "xrCreateInstance",
+	GetProcAddr(XR_NULL_HANDLE, "xrCreateInstance",
 		(PFN_xrVoidFunction*)&xrCreateInstanceFunc);
 	if (!xrCreateInstanceFunc)
 	{
@@ -668,22 +723,22 @@ bool FDisplayXRSession::CreateInstance()
 	// SPEC_VERSION: the released runtime v2.0.0 advertises version 1 (numbering
 	// restarted at the XR_EXT_*->XR_DXR_* rename) while carrying the full
 	// spec-3 struct set, so a `>= 2` gate would reject a perfectly capable runtime.
-	ViewRigExtensionVersion = GetInstanceExtensionVersion(XR_DXR_VIEW_RIG_EXTENSION_NAME);
-	bHasViewRig = ViewRigExtensionVersion != 0;
-	if (bHasViewRig)
+	Out.ViewRigExtensionVersion = GetInstanceExtensionVersion(GetProcAddr, XR_DXR_VIEW_RIG_EXTENSION_NAME);
+	Out.bHasViewRig = Out.ViewRigExtensionVersion != 0;
+	if (Out.bHasViewRig)
 	{
 		Extensions.Add(XR_DXR_VIEW_RIG_EXTENSION_NAME);
 	}
 	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s: %s (spec %u)"),
 		TEXT(XR_DXR_VIEW_RIG_EXTENSION_NAME),
-		bHasViewRig ? TEXT("AVAILABLE (runtime owns the view math)")
+		Out.bHasViewRig ? TEXT("AVAILABLE (runtime owns the view math)")
 		            : TEXT("ABSENT — stereo disabled, raw views passed through"),
-		ViewRigExtensionVersion);
+		Out.ViewRigExtensionVersion);
 	// The one place the spec version IS the gate: rig-frame hand joints
 	// (spec 4, runtime #2189). An older runtime ignores the descriptor on the
 	// joint locate and answers in base space without an error.
 	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: rig-scoped hand joints: %s"),
-		bHasViewRig && dxr_pose::RuntimeLocatesRigScopedHandJoints(ViewRigExtensionVersion)
+		Out.bHasViewRig && dxr_pose::RuntimeLocatesRigScopedHandJoints(Out.ViewRigExtensionVersion)
 			? TEXT("YES (the rig is chained on xrLocateHandJointsEXT)")
 			: TEXT("NO (runtime older than XR_DXR_view_rig spec 4 — hands are right only on a canvas centred on the display)"));
 
@@ -700,28 +755,28 @@ bool FDisplayXRSession::CreateInstance()
 	// xrCreateInstance with XR_ERROR_VALIDATION_FAILURE when an enabled
 	// extension's dependencies are missing from the same list — enabling
 	// display_zones alone took the whole session down, not just zones.
-	const bool bZonesAdvertised = IsInstanceExtensionSupported(XR_DXR_DISPLAY_ZONES_EXTENSION_NAME);
-	const bool bLocal3DZoneAdvertised = IsInstanceExtensionSupported(XR_DXR_LOCAL_3D_ZONE_EXTENSION_NAME);
-	bHasDisplayZones = bZonesAdvertised && bLocal3DZoneAdvertised && bHasViewRig;
-	if (bHasDisplayZones)
+	const bool bZonesAdvertised = IsInstanceExtensionSupported(GetProcAddr, XR_DXR_DISPLAY_ZONES_EXTENSION_NAME);
+	const bool bLocal3DZoneAdvertised = IsInstanceExtensionSupported(GetProcAddr, XR_DXR_LOCAL_3D_ZONE_EXTENSION_NAME);
+	Out.bHasDisplayZones = bZonesAdvertised && bLocal3DZoneAdvertised && Out.bHasViewRig;
+	if (Out.bHasDisplayZones)
 	{
 		Extensions.Add(XR_DXR_LOCAL_3D_ZONE_EXTENSION_NAME);
 		Extensions.Add(XR_DXR_DISPLAY_ZONES_EXTENSION_NAME);
 	}
 	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s: %s"),
 		TEXT(XR_DXR_DISPLAY_ZONES_EXTENSION_NAME),
-		bHasDisplayZones
+		Out.bHasDisplayZones
 			? TEXT("AVAILABLE (zone-scoped locate + weave-to-texture canvas)")
 			: (bZonesAdvertised
 				? TEXT("ABSENT — advertised but a dependency is not; not enabled")
 				: TEXT("ABSENT — single full-window canvas only")));
-	if (bZonesAdvertised && !bHasDisplayZones)
+	if (bZonesAdvertised && !Out.bHasDisplayZones)
 	{
 		UE_LOG(LogDisplayXRSession, Warning,
 			TEXT("DisplayXR Session: %s advertised but left disabled — %s missing, %s missing"),
 			TEXT(XR_DXR_DISPLAY_ZONES_EXTENSION_NAME),
 			bLocal3DZoneAdvertised ? TEXT("nothing") : TEXT(XR_DXR_LOCAL_3D_ZONE_EXTENSION_NAME),
-			bHasViewRig ? TEXT("nothing") : TEXT(XR_DXR_VIEW_RIG_EXTENSION_NAME));
+			Out.bHasViewRig ? TEXT("nothing") : TEXT(XR_DXR_VIEW_RIG_EXTENSION_NAME));
 	}
 
 	// XR_EXT_hand_tracking: the standard Khronos extension the runtime serves
@@ -732,28 +787,28 @@ bool FDisplayXRSession::CreateInstance()
 	// XrSystemHandTrackingPropertiesEXT in QueryDisplayInfo — a runtime always
 	// advertises the extension, but reports supportsHandTracking only when a
 	// provider claimed the hand-tracking roles.
-	bHasHandTracking = IsInstanceExtensionSupported(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
-	if (bHasHandTracking)
+	Out.bHasHandTracking = IsInstanceExtensionSupported(GetProcAddr, XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+	if (Out.bHasHandTracking)
 	{
 		Extensions.Add(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
 	}
 	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s: %s"),
 		TEXT(XR_EXT_HAND_TRACKING_EXTENSION_NAME),
-		bHasHandTracking ? TEXT("AVAILABLE (IHandTracker will be served)")
+		Out.bHasHandTracking ? TEXT("AVAILABLE (IHandTracker will be served)")
 		                 : TEXT("ABSENT — no hand tracking"));
 
 	// XR_LOGITECH_mx_ink_stylus_interaction: the Khronos interaction profile a
 	// stylus input provider is served under. Same rules: probe, then request.
 	// Without it the action set still binds khr/simple_controller, which every
 	// controller profile can fall back to.
-	bHasStylusInteraction = IsInstanceExtensionSupported(DISPLAYXR_MX_INK_STYLUS_INTERACTION_EXTENSION_NAME);
-	if (bHasStylusInteraction)
+	Out.bHasStylusInteraction = IsInstanceExtensionSupported(GetProcAddr, DISPLAYXR_MX_INK_STYLUS_INTERACTION_EXTENSION_NAME);
+	if (Out.bHasStylusInteraction)
 	{
 		Extensions.Add(DISPLAYXR_MX_INK_STYLUS_INTERACTION_EXTENSION_NAME);
 	}
 	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s: %s"),
 		TEXT(DISPLAYXR_MX_INK_STYLUS_INTERACTION_EXTENSION_NAME),
-		bHasStylusInteraction ? TEXT("AVAILABLE (stylus interaction profile will be bound)")
+		Out.bHasStylusInteraction ? TEXT("AVAILABLE (stylus interaction profile will be bound)")
 		                      : TEXT("ABSENT - controllers bound through khr/simple_controller only"));
 
 	XrInstanceCreateInfo CreateInfo = {XR_TYPE_INSTANCE_CREATE_INFO};
@@ -765,7 +820,7 @@ bool FDisplayXRSession::CreateInstance()
 	CreateInfo.enabledExtensionCount = (uint32_t)Extensions.Num();
 	CreateInfo.enabledExtensionNames = Extensions.GetData();
 
-	XrResult Result = xrCreateInstanceFunc(&CreateInfo, &Instance);
+	XrResult Result = xrCreateInstanceFunc(&CreateInfo, &Out.Instance);
 
 	// Retry with the core set if an optional extension was rejected. A runtime
 	// may advertise an extension and still refuse to enable it — most often
@@ -782,15 +837,15 @@ bool FDisplayXRSession::CreateInstance()
 			(int)Result, Extensions.Num() - CoreExtensionCount);
 
 		Extensions.SetNum(CoreExtensionCount);
-		bHasViewRig = false;
-		ViewRigExtensionVersion = 0;
-		bHasDisplayZones = false;
-		bHasHandTracking = false;
-		bHasStylusInteraction = false;
+		Out.bHasViewRig = false;
+		Out.ViewRigExtensionVersion = 0;
+		Out.bHasDisplayZones = false;
+		Out.bHasHandTracking = false;
+		Out.bHasStylusInteraction = false;
 		CreateInfo.enabledExtensionCount = (uint32_t)Extensions.Num();
 		CreateInfo.enabledExtensionNames = Extensions.GetData();
 
-		Result = xrCreateInstanceFunc(&CreateInfo, &Instance);
+		Result = xrCreateInstanceFunc(&CreateInfo, &Out.Instance);
 		if (XR_SUCCEEDED(Result))
 		{
 			UE_LOG(LogDisplayXRSession, Warning,
@@ -808,33 +863,30 @@ bool FDisplayXRSession::CreateInstance()
 
 	// Get system
 	PFN_xrGetSystem xrGetSystemFunc = nullptr;
-	xrGetInstanceProcAddrFunc(Instance, "xrGetSystem", (PFN_xrVoidFunction*)&xrGetSystemFunc);
+	GetProcAddr(Out.Instance, "xrGetSystem", (PFN_xrVoidFunction*)&xrGetSystemFunc);
 
 	XrSystemGetInfo SystemGetInfo = {XR_TYPE_SYSTEM_GET_INFO};
 	SystemGetInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
-	Result = xrGetSystemFunc ? xrGetSystemFunc(Instance, &SystemGetInfo, &SystemId) : XR_ERROR_FUNCTION_UNSUPPORTED;
+	Result = xrGetSystemFunc ? xrGetSystemFunc(Out.Instance, &SystemGetInfo, &Out.SystemId) : XR_ERROR_FUNCTION_UNSUPPORTED;
 	if (!XR_SUCCEEDED(Result))
 	{
 		UE_LOG(LogDisplayXRSession, Error, TEXT("DisplayXR Session: xrGetSystem failed (%d)"), (int)Result);
-		// The caller unloads the runtime next, so destroy the instance now: a
-		// handle left behind would be torn down at exit through a null
-		// xrGetInstanceProcAddr (#98).
+		// Destroy the instance now: at startup the caller unloads the runtime
+		// next, and a handle left behind would be torn down at exit through a
+		// null xrGetInstanceProcAddr (#98); a recreate must not leave one
+		// alive either (the runtime keeps one live instance per process).
 		PFN_xrDestroyInstance xrDestroyInstanceFunc = nullptr;
-		xrGetInstanceProcAddrFunc(Instance, "xrDestroyInstance", (PFN_xrVoidFunction*)&xrDestroyInstanceFunc);
+		GetProcAddr(Out.Instance, "xrDestroyInstance", (PFN_xrVoidFunction*)&xrDestroyInstanceFunc);
 		if (xrDestroyInstanceFunc)
 		{
-			xrDestroyInstanceFunc(Instance);
+			xrDestroyInstanceFunc(Out.Instance);
 		}
-		Instance = XR_NULL_HANDLE;
-		SystemId = XR_NULL_SYSTEM_ID;
+		Out.Instance = XR_NULL_HANDLE;
+		Out.SystemId = XR_NULL_SYSTEM_ID;
 		return false;
 	}
 
-	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: Instance created, SystemId=%llu"), (unsigned long long)SystemId);
-
-	// Actions and suggested bindings are per instance and must exist before the
-	// first xrAttachSessionActionSets.
-	Controllers->OnInstanceCreated(Instance, xrGetInstanceProcAddrFunc, bHasStylusInteraction);
+	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: Instance created, SystemId=%llu"), (unsigned long long)Out.SystemId);
 	return true;
 }
 
@@ -1794,12 +1846,12 @@ bool FDisplayXRSession::CreateSessionWithGraphics(void* D3DDevice, void* Command
 		DestroySession();
 	}
 
-	// The instance is not re-created after a loss: every call on it fails, so
-	// say why instead of a bare xrCreateSession error.
+	// Every call on a lost instance fails, so say why instead of a bare
+	// xrCreateSession error. A new instance (BeginInstanceRecreate) clears it.
 	if (bInstanceLost.Load())
 	{
 		UE_LOG(LogDisplayXRSession, Warning,
-			TEXT("DisplayXR Session: the runtime instance was lost earlier in this run (did the DisplayXR service stop?): no 3D until the app is restarted"));
+			TEXT("DisplayXR Session: the runtime instance was lost (did the DisplayXR service stop?): no session until a new instance is created"));
 		return false;
 	}
 
@@ -2321,6 +2373,91 @@ void FDisplayXRSession::MarkSessionLost(const TCHAR* Why, bool bInstance)
 		UE_LOG(LogDisplayXRSession, Warning,
 			TEXT("DisplayXR Session: session lost (%s) — frame loop parked; the device falls back to 2D"), Why);
 	}
+}
+
+bool FDisplayXRSession::BeginInstanceRecreate()
+{
+	check(IsInGameThread());
+	if (!bActive || !xrGetInstanceProcAddrFunc || InstanceRecreate.IsValid())
+	{
+		return false;
+	}
+
+	// A session a failed start left behind (created, never begun) goes first.
+	DestroySession();
+
+	// Then the old instance's action set, as in Shutdown. From here until the
+	// new instance is adopted the session has no instance and no function
+	// resolved from the old one, so every call site returns before the runtime.
+	const XrInstance OldInstance = Instance;
+	if (OldInstance != XR_NULL_HANDLE)
+	{
+		Controllers->OnInstanceDestroying();
+	}
+	Instance = XR_NULL_HANDLE;
+	SystemId = XR_NULL_SYSTEM_ID;
+	xrRequestDisplayModeFunc = nullptr;
+	xrRequestDisplayRenderingModeFunc = nullptr;
+	xrEnumerateDisplayRenderingModesFunc = nullptr;
+	xrCaptureAtlasFunc = nullptr;
+	xrPollEventFunc = nullptr;
+	xrEndSessionFunc = nullptr;
+	xrLocateViewsFunc = nullptr;
+	xrCreateHandTrackerFunc = nullptr;
+	xrDestroyHandTrackerFunc = nullptr;
+	xrLocateHandJointsFunc = nullptr;
+
+	// The worker gets copies, never this object (see Shutdown).
+	const PFN_xrGetInstanceProcAddr GetProcAddr = xrGetInstanceProcAddrFunc;
+	InstanceRecreate = Async(EAsyncExecution::Thread, [GetProcAddr, OldInstance]()
+	{
+		// Destroy first: the runtime keeps one live instance per process.
+		if (OldInstance != XR_NULL_HANDLE)
+		{
+			PFN_xrDestroyInstance DestroyInstanceFunc = nullptr;
+			GetProcAddr(OldInstance, "xrDestroyInstance", (PFN_xrVoidFunction*)&DestroyInstanceFunc);
+			const XrResult DestroyResult = DestroyInstanceFunc ? DestroyInstanceFunc(OldInstance) : XR_ERROR_FUNCTION_UNSUPPORTED;
+			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: old instance destroyed (%d)"), (int)DestroyResult);
+		}
+		FCreatedInstance Created;
+		if (!CreateInstanceAndSystem(GetProcAddr, Created))
+		{
+			Created = FCreatedInstance();
+		}
+		return Created;
+	});
+	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: creating a new instance on a worker thread"));
+	return true;
+}
+
+FDisplayXRSession::EInstanceRecreate FDisplayXRSession::PollInstanceRecreate()
+{
+	check(IsInGameThread());
+	if (!InstanceRecreate.IsValid())
+	{
+		return EInstanceRecreate::Idle;
+	}
+	if (!InstanceRecreate.IsReady())
+	{
+		return EInstanceRecreate::Running;
+	}
+
+	const FCreatedInstance Created = InstanceRecreate.Consume();
+	if (Created.Instance == XR_NULL_HANDLE)
+	{
+		return EInstanceRecreate::Failed;
+	}
+
+	AdoptInstance(Created);
+	// The runtime picked its display again: read what it reports now. The
+	// worst-case atlas is measured again by the next session's mode table.
+	QueryDisplayInfo();
+	MaxAtlasW = 0;
+	MaxAtlasH = 0;
+	bInstanceLost.Store(false);
+	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: new instance in place (display %d x %d px)"),
+		DisplayInfo.DisplayPixelWidth, DisplayInfo.DisplayPixelHeight);
+	return EInstanceRecreate::Ready;
 }
 
 void FDisplayXRSession::SetSceneTransform(const FTransform& InTransform, bool bEnabled)

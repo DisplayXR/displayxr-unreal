@@ -83,6 +83,19 @@ static TAutoConsoleVariable<int32> CVarDisplayXROpenOnDisplay(
 	TEXT("0: leave the window where Windows and UE put it."),
 	ECVF_Default);
 
+// Bring 3D back after a session loss. Read when the session is lost.
+static TAutoConsoleVariable<int32> CVarDisplayXRRecoverAfterLoss(
+	TEXT("r.DisplayXR.RecoverAfterLoss"),
+	1,
+	TEXT("After the runtime loses the session (for example the DisplayXR service stopped), the game renders 2D.\n")
+	TEXT("1 (default): keep trying to bring 3D back with a new runtime instance and session: first after 2 s, then the wait doubles after each failed try, up to 30 s.\n")
+	TEXT("0: stay 2D until the app is restarted."),
+	ECVF_Default);
+
+// TickLossRecovery: the wait before the first try, and its cap.
+static constexpr double LossRecoveryFirstDelaySeconds = 2.0;
+static constexpr double LossRecoveryMaxDelaySeconds = 30.0;
+
 #include "Misc/ConfigCacheIni.h"
 
 static bool IsOpenOnDisplayOn()
@@ -1462,6 +1475,18 @@ void FDisplayXRDevice::UpdateViewport(bool bUseSeparateRenderTarget, const FView
 
 bool FDisplayXRDevice::OnStartGameFrame(FWorldContext& WorldContext)
 {
+	// 3D came back after a loss (TickLossRecovery, last frame). Stereo turns on
+	// here, before this frame's viewport draw picks its render target.
+	if (bStereoResumePending)
+	{
+		bStereoResumePending = false;
+		if (Compositor)
+		{
+			bStereoUnavailable.Store(false);
+			UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] DisplayXR Device: 3D is back — rendering stereo again"), WorldCtxTag());
+		}
+	}
+
 	// Open on the 3D display (#93), on every engine version. Placed before
 	// UpdateGameWindow, as on 5.7, where UpdateGameWindow runs later in the
 	// frame (UpdateViewport, at the viewport draw).
@@ -1531,37 +1556,16 @@ void FDisplayXRDevice::UpdateGameWindow(SViewport* ViewportWidget)
 	{
 		bCompositorCreationAttempted = true;
 
-		// HWND selection: editor native-PIE sets FDisplayXRPlatform::
-		// OverrideCompositorHWND to a raw-Win32 mirror so the runtime has a
-		// dedicated window to target, independent of the PIE viewport (which
-		// is embedded in the editor). Game mode leaves the override null and
-		// uses the viewport-widget HWND already resolved above.
-		if (FDisplayXRPlatform::OverrideCompositorHWND)
-		{
-			WindowHandle = FDisplayXRPlatform::OverrideCompositorHWND;
-			UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] UpdateGameWindow: using OverrideCompositorHWND=%p"),
-				WorldCtxTag(), WindowHandle);
-		}
-
-
-		// Get D3D device and command queue from UE's RHI
-		void* D3DDevice = GDynamicRHI ? GDynamicRHI->RHIGetNativeDevice() : nullptr;
-		void* CommandQueue = GDynamicRHI ? GDynamicRHI->RHIGetNativeGraphicsQueue() : nullptr;
-
-		if (D3DDevice && WindowHandle)
-		{
-			Compositor = MakeUnique<FDisplayXRCompositor>(Session);
-			if (!Compositor->Initialize(WindowHandle, D3DDevice, CommandQueue))
-			{
-				UE_LOG(LogDisplayXRDevice, Warning, TEXT("[%s] DisplayXR Device: Compositor initialization failed"), WorldCtxTag());
-				Compositor.Reset();
-			}
-		}
-
-		// One-shot: no compositor now means no 3D until the next re-arm. Say so
-		// to UE (IsStereoEnabled) so it renders 2D instead of two views nobody
+		// One-shot: no compositor now means no 3D until the next re-arm (or,
+		// after a loss, until TickLossRecovery brings it back). Say so to UE
+		// (IsStereoEnabled) so it renders 2D instead of two views nobody
 		// presents.
-		if (!Compositor)
+		if (TryCreateCompositor(WindowHandle))
+		{
+			// The editor's next play session started on a session that works.
+			bLossRecoveryArmed = false;
+		}
+		else
 		{
 			bStereoUnavailable.Store(true);
 			UE_LOG(LogDisplayXRDevice, Warning, TEXT("[%s] DisplayXR Device: 3D could not start — rendering 2D"), WorldCtxTag());
@@ -1574,11 +1578,103 @@ void FDisplayXRDevice::UpdateGameWindow(SViewport* ViewportWidget)
 		ShutdownCompositorAfterSessionLoss();
 	}
 
+	// After a loss: try to bring 3D back.
+	TickLossRecovery(WindowHandle);
+
 	// Tick compositor for deferred swapchain creation
 	if (Compositor)
 	{
 		Compositor->Tick();
 	}
+}
+
+bool FDisplayXRDevice::TryCreateCompositor(void* WindowHandle)
+{
+	// HWND selection: editor native-PIE sets FDisplayXRPlatform::
+	// OverrideCompositorHWND to a raw-Win32 mirror so the runtime has a
+	// dedicated window to target, independent of the PIE viewport (which
+	// is embedded in the editor). Game mode leaves the override null and
+	// uses the viewport-widget HWND UpdateGameWindow resolved.
+	if (FDisplayXRPlatform::OverrideCompositorHWND)
+	{
+		WindowHandle = FDisplayXRPlatform::OverrideCompositorHWND;
+		UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] UpdateGameWindow: using OverrideCompositorHWND=%p"),
+			WorldCtxTag(), WindowHandle);
+	}
+
+	// Get D3D device and command queue from UE's RHI
+	void* D3DDevice = GDynamicRHI ? GDynamicRHI->RHIGetNativeDevice() : nullptr;
+	void* CommandQueue = GDynamicRHI ? GDynamicRHI->RHIGetNativeGraphicsQueue() : nullptr;
+
+	if (D3DDevice && WindowHandle)
+	{
+		Compositor = MakeUnique<FDisplayXRCompositor>(Session);
+		if (!Compositor->Initialize(WindowHandle, D3DDevice, CommandQueue))
+		{
+			UE_LOG(LogDisplayXRDevice, Warning, TEXT("[%s] DisplayXR Device: Compositor initialization failed"), WorldCtxTag());
+			Compositor.Reset();
+		}
+	}
+	return Compositor.IsValid();
+}
+
+void FDisplayXRDevice::TickLossRecovery(void* WindowHandle)
+{
+	if (!bLossRecoveryArmed || Compositor || !Session || bBetweenPlaySessions)
+	{
+		return;
+	}
+	// No window to bind this frame: wait for one, and keep a finished
+	// instance for then.
+	if (!WindowHandle && !FDisplayXRPlatform::OverrideCompositorHWND)
+	{
+		return;
+	}
+
+	const double Now = FPlatformTime::Seconds();
+	switch (Session->PollInstanceRecreate())
+	{
+	case FDisplayXRSession::EInstanceRecreate::Running:
+		return;
+
+	case FDisplayXRSession::EInstanceRecreate::Idle:
+		if (Now < LossRecoveryNextTime)
+		{
+			return;
+		}
+		if (Session->BeginInstanceRecreate())
+		{
+			UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] DisplayXR Device: trying to bring 3D back (new runtime instance and session)"),
+				WorldCtxTag());
+			return;
+		}
+		break;
+
+	case FDisplayXRSession::EInstanceRecreate::Ready:
+		// The session is created with the compositor, as at startup: on this
+		// thread, with the game's D3D device and window. One-shot creation
+		// stays latched; recovery owns the retries.
+		bCompositorCreationAttempted = true;
+		if (TryCreateCompositor(WindowHandle))
+		{
+			bLossRecoveryArmed = false;
+			bStereoResumePending = true;
+			LossRecoveredTime = Now;
+			UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] DisplayXR Device: new runtime instance and session running; stereo resumes next frame"),
+				WorldCtxTag());
+			return;
+		}
+		UE_LOG(LogDisplayXRDevice, Warning, TEXT("[%s] DisplayXR Device: new runtime instance, but 3D could not start on it"), WorldCtxTag());
+		break;
+
+	case FDisplayXRSession::EInstanceRecreate::Failed:
+		UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] DisplayXR Device: the runtime gave no new instance"), WorldCtxTag());
+		break;
+	}
+
+	LossRecoveryDelay = FMath::Min(LossRecoveryDelay * 2.0, LossRecoveryMaxDelaySeconds);
+	LossRecoveryNextTime = Now + LossRecoveryDelay;
+	UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] DisplayXR Device: still 2D; next try in %.0f s"), WorldCtxTag(), LossRecoveryDelay);
 }
 
 void FDisplayXRDevice::ShutdownCompositorForSessionEnd()
@@ -1587,8 +1683,10 @@ void FDisplayXRDevice::ShutdownCompositorForSessionEnd()
 
 	// Stay disarmed: creation only re-opens at RearmCompositorCreation(), so a
 	// trailing UpdateGameWindow during teardown cannot bind a new compositor to a
-	// window that is about to be destroyed.
+	// window that is about to be destroyed. The same holds for loss recovery.
 	bCompositorCreationAttempted = true;
+	bBetweenPlaySessions = true;
+	bStereoResumePending = false;
 
 #if PLATFORM_WINDOWS
 	// The move/resize subclass was installed on the session's window (in the
@@ -1656,19 +1754,19 @@ void FDisplayXRDevice::ShutdownCompositorAfterSessionLoss()
 	Session->DestroySession();
 
 	// Same bookkeeping as ShutdownCompositorForSessionEnd. Creation stays
-	// latched (bCompositorCreationAttempted), so no new compositor is built for
-	// this run; IsStereoUnavailable keeps stereo and the separate render target
-	// off from this frame on.
+	// latched (bCompositorCreationAttempted), so the one-shot path builds no
+	// new compositor for this run; IsStereoUnavailable keeps stereo and the
+	// separate render target off from this frame on.
 	bSwapchainRTReallocPending = true;
 	CachedWindowW = 0;
 	CachedWindowH = 0;
 	bStereoUnavailable.Store(true);
+	bStereoResumePending = false;
 
 	if (Session->IsInstanceLost())
 	{
 		UE_LOG(LogDisplayXRDevice, Warning,
-			TEXT("[%s] The runtime instance was lost (did the DisplayXR service stop?): 3D stays off until the app is restarted"),
-			WorldCtxTag());
+			TEXT("[%s] The runtime instance was lost (did the DisplayXR service stop?)"), WorldCtxTag());
 	}
 
 	// Under the shell the module's window hider keeps UE's own window clipped
@@ -1679,7 +1777,27 @@ void FDisplayXRDevice::ShutdownCompositorAfterSessionLoss()
 	{
 		UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] Workspace session lost: requesting app exit"), WorldCtxTag());
 		FPlatformMisc::RequestExit(false);
+		return;
 	}
+
+	if (CVarDisplayXRRecoverAfterLoss.GetValueOnGameThread() == 0)
+	{
+		UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] r.DisplayXR.RecoverAfterLoss is 0: 2D until the app is restarted"), WorldCtxTag());
+		return;
+	}
+
+	// Arm TickLossRecovery. A loss soon after the last recovery keeps growing
+	// the wait instead of starting over, so a runtime that keeps failing is not
+	// re-created every few seconds.
+	const double Now = FPlatformTime::Seconds();
+	const bool bFlapping = LossRecoveredTime >= 0.0 && Now - LossRecoveredTime < LossRecoveryMaxDelaySeconds;
+	LossRecoveryDelay = bFlapping
+		? FMath::Min(FMath::Max(LossRecoveryDelay, LossRecoveryFirstDelaySeconds) * 2.0, LossRecoveryMaxDelaySeconds)
+		: LossRecoveryFirstDelaySeconds;
+	LossRecoveryNextTime = Now + LossRecoveryDelay;
+	bLossRecoveryArmed = true;
+	UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] DisplayXR Device: rendering 2D; trying to bring 3D back in %.0f s"),
+		WorldCtxTag(), LossRecoveryDelay);
 }
 
 void FDisplayXRDevice::RearmCompositorCreation()
@@ -1694,6 +1812,10 @@ void FDisplayXRDevice::RearmCompositorCreation()
 	// The next UpdateGameWindow re-installs the move/resize subclass on the new
 	// session's window.
 	bWndProcHookSuppressed = false;
+	// A loss recovery the last play session left armed resumes now, and tries
+	// at once if the one-shot creation above finds no instance to build on.
+	bBetweenPlaySessions = false;
+	LossRecoveryNextTime = 0.0;
 
 	UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] RearmCompositorCreation: deferred compositor creation re-armed"),
 		WorldCtxTag());
