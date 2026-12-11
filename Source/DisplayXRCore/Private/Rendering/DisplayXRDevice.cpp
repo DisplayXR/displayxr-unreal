@@ -27,8 +27,25 @@
 #if PLATFORM_WINDOWS
 #include "Windows/AllowWindowsPlatformTypes.h"
 #include <windows.h>
+#include <shellscalingapi.h>
 #include "Windows/HideWindowsPlatformTypes.h"
+#pragma comment(lib, "Shcore.lib")
 #endif
+
+// Whether window rects are in physical pixels: the process's own DPI
+// awareness, which DisplayXRCore sets to per-monitor at startup. Not
+// FPlatformApplicationMisc::IsHighDPIAwarenessEnabled(): that is Slate's UI
+// scaling switch, which a game has off by default (bAllowHighDPIInGameMode,
+// FSlateApplication::InitHighDPI) while the process still runs per-monitor.
+static bool IsProcessPerMonitorDpiAware()
+{
+#if PLATFORM_WINDOWS
+	PROCESS_DPI_AWARENESS Awareness = PROCESS_DPI_UNAWARE;
+	return SUCCEEDED(GetProcessDpiAwareness(nullptr, &Awareness)) && Awareness == PROCESS_PER_MONITOR_DPI_AWARE;
+#else
+	return FPlatformApplicationMisc::IsHighDPIAwarenessEnabled();
+#endif
+}
 
 // Shared displayxr::math (displayxr-common submodule, Source/ThirdParty).
 // The headers carry their own extern "C" guards.
@@ -487,7 +504,7 @@ bool FDisplayXRDevice::GetHMDMonitorInfo(MonitorInfo& MonitorDesc)
 	TSharedPtr<SWindow> Window = (GEngine && GEngine->GameViewport) ? GEngine->GameViewport->GetWindow() : nullptr;
 	const bool bFullscreenWindow = Window.IsValid() && Window->GetWindowMode() != EWindowMode::Windowed;
 	if (!GIsEditor && CVarDisplayXROpenOnDisplay.GetValueOnAnyThread() != 0
-		&& bFullscreenWindow && FPlatformApplicationMisc::IsHighDPIAwarenessEnabled()
+		&& bFullscreenWindow && IsProcessPerMonitorDpiAware()
 		&& P.bHasFullInfo && P.bPanelConfirmed)
 	{
 		MonitorDesc.MonitorName = P.DeviceName;
@@ -513,7 +530,7 @@ void FDisplayXRDevice::SeedGameWindowPosition()
 	// -WinX/-WinY are the only position CreateGameWindow takes, so seed them
 	// with the panel origin before it runs. A game's own -WinX/-WinY win.
 	if (GIsEditor || IsRunningCommandlet() || CVarDisplayXROpenOnDisplay.GetValueOnAnyThread() == 0
-		|| !FPlatformApplicationMisc::IsHighDPIAwarenessEnabled())
+		|| !IsProcessPerMonitorDpiAware())
 	{
 		return;
 	}
@@ -573,7 +590,7 @@ void FDisplayXRDevice::PlaceGameWindowOnDisplay()
 			return Finish(TEXT("off (r.DisplayXR.OpenOnDisplay 0)"));
 		}
 		if (Window->GetWindowMode() == EWindowMode::WindowedFullscreen && P.bHasFullInfo && P.bPanelConfirmed
-			&& FPlatformApplicationMisc::IsHighDPIAwarenessEnabled())
+			&& IsProcessPerMonitorDpiAware())
 		{
 			// UE already put it on the panel (GetHMDMonitorInfo). Moving there
 			// from a monitor with another DPI makes Windows send a DPI change,
@@ -592,11 +609,11 @@ void FDisplayXRDevice::PlaceGameWindowOnDisplay()
 		{
 			return Finish(TEXT("-WinX/-WinY given: the window stays where the command line put it"));
 		}
-		if (!FPlatformApplicationMisc::IsHighDPIAwarenessEnabled())
+		if (!IsProcessPerMonitorDpiAware())
 		{
 			// The runtime's rect is in physical pixels; a DPI-unaware process
 			// would place the window wrong on a mixed-DPI desktop.
-			return Finish(TEXT("high-DPI awareness is off: the window stays where it opened"));
+			return Finish(TEXT("the process is not per-monitor DPI-aware: the window stays where it opened"));
 		}
 		if (!P.bHasOrigin)
 		{
