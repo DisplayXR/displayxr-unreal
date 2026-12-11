@@ -9,7 +9,9 @@
 #include "SceneViewExtension.h"
 #include "DisplayXRSession.h"
 #include "DisplayXRCompositor.h"
+#include "DisplayXRDebugCanvasLayers.h"
 #include "RenderGraphBuilder.h"
+#include "Misc/EngineVersionComparison.h"
 
 /**
  * Custom HMD device for DisplayXR.
@@ -48,7 +50,7 @@ public:
 	 * GetCurrentPose returning false -- keep the two in step.
 	 *
 	 * FHeadMountedDisplayBase answers this with IsStereoEnabled() || IsHeadTrackingEnforced(),
-	 * and IsStereoEnabled() is unconditionally true for us, so the base class reports
+	 * and IsStereoEnabled() is true for us whenever 3D runs, so the base class reports
 	 * "head-tracked" whenever the plugin is loaded. Games branch on that to hand camera
 	 * placement to the HMD. UCameraComponent::IsXRHeadTrackedCamera() is the gate, and a
 	 * camera component that takes it drops its own view calculation: Lyra's discards its
@@ -87,6 +89,14 @@ public:
 		const EControllerHand Hand, FXRHandTrackingState& HandTrackingState) override;
 	virtual void ResetOrientationAndPosition(float Yaw) override;
 	virtual void OnBeginPlay(FWorldContext& InWorldContext) override;
+	// Every engine version: open the game window on the 3D display (#93). On
+	// UE 5.8 also UpdateViewport's per-frame window work (#92, see below).
+	virtual bool OnStartGameFrame(FWorldContext& WorldContext) override;
+
+	/** Module startup, before UE creates the game window: seed -WinX/-WinY
+	 *  with the panel origin so the window is created on the 3D display
+	 *  instead of flashing on the primary monitor first (#93). */
+	static void SeedGameWindowPosition();
 
 	// --- IHeadMountedDisplay ---
 	virtual bool IsHMDConnected() override;
@@ -99,8 +109,12 @@ public:
 	virtual bool IsChromaAbCorrectionEnabled() const override;
 	virtual IHeadMountedDisplay* GetHMDDevice() override;
 	virtual bool GetHMDDistortionEnabled(EShadingPath ShadingPath) const override;
+	virtual FIntPoint GetIdealDebugCanvasRenderTargetSize() const override;
 
 	// --- IStereoRendering ---
+	virtual IStereoLayers* GetStereoLayers() override;
+	/** True unless 3D is unavailable (IsStereoUnavailable): then UE renders one
+	 *  normal 2D view into its own window. */
 	virtual bool IsStereoEnabled() const override;
 	virtual bool EnableStereo(bool stereo) override;
 	virtual void AdjustViewRect(const int32 ViewIndex, int32& X, int32& Y, uint32& SizeX, uint32& SizeY) const override;
@@ -115,6 +129,7 @@ public:
 	virtual bool ShouldUseSeparateRenderTarget() const override;
 	virtual void CalculateRenderTargetSize(const FViewport& Viewport, uint32& InOutSizeX, uint32& InOutSizeY) override;
 	virtual bool NeedReAllocateViewportRenderTarget(const FViewport& Viewport) override;
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
 	virtual void UpdateViewport(bool bUseSeparateRenderTarget, const FViewport& Viewport, SViewport* ViewportWidget) override;
 	virtual bool AllocateRenderTargetTexture(uint32 Index, uint32 SizeX, uint32 SizeY, uint8 Format,
 		uint32 NumMips, ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags,
@@ -124,6 +139,15 @@ public:
 		uint32 NumLayers, ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags,
 		TArray<FTextureRHIRef>& OutTargetableTextures,
 		TArray<FTextureRHIRef>& OutShaderResourceTextures, uint32 NumSamples = 1) override;
+#else
+	// UE 5.8 dropped UpdateViewport and the singular allocator (#92):
+	// OnStartGameFrame (declared above) does UpdateViewport's work, and the
+	// plural allocator makes the target the singular one used to.
+	virtual bool AllocateRenderTargetTextures(FRHICommandListBase& RHICmdList, uint32 SizeX, uint32 SizeY,
+		uint8 Format, uint32 NumLayers, ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags,
+		TArray<FTextureRHIRef>& OutTargetableTextures,
+		TArray<FTextureRHIRef>& OutShaderResourceTextures, uint32 NumSamples = 1) override;
+#endif
 	virtual int32 AcquireColorTexture() override;
 	virtual EPixelFormat GetActualColorSwapchainFormat() const override;
 	virtual void RenderTexture_RenderThread(FRDGBuilder& GraphBuilder, FRDGTextureRef BackBuffer,
@@ -147,7 +171,7 @@ public:
 	 * is bound to is still alive.
 	 *
 	 * Deliberately leaves compositor creation DISARMED: a trailing
-	 * UpdateViewport during teardown would otherwise rebuild a compositor bound
+	 * UpdateGameWindow during teardown would otherwise rebuild a compositor bound
 	 * to a dying window. RearmCompositorCreation() re-opens creation when the
 	 * next session starts. Safe to call when no compositor exists.
 	 *
@@ -176,6 +200,38 @@ private:
 	void ComputeViews();
 	void ComputeMonoView(bool bUnionFovValid, const XrFovf& UnionFov);
 
+	// Per-frame game-window work: cache the window handle, hook its WndProc,
+	// create the compositor once, tick it. UpdateViewport (UE 5.7) or
+	// OnStartGameFrame (UE 5.8) calls it with the game viewport's widget.
+	void UpdateGameWindow(SViewport* ViewportWidget);
+
+	// Where the atlas goes, decided the same way on every engine version.
+	enum class EAtlasTarget : uint8
+	{
+		EngineDefault, // editor in-tab texture mode: the viewport's own target
+		OwnTarget,     // one B8G8R8A8 target of ours (compositor not ready, or per-eye UI)
+		Swapchain,     // the compositor's swapchain images, zero-copy
+	};
+	EAtlasTarget ChooseAtlasTarget(TArray<FTextureRHIRef>& OutSwapchainImages) const;
+
+	/**
+	 * 3D cannot run (bStereoUnavailable): the compositor failed to start, or
+	 * the runtime lost the session or the instance and UpdateGameWindow tore
+	 * the compositor down. Stereo is then reported off and the separate render
+	 * target dropped, so UE renders one normal 2D view into its own window.
+	 */
+	bool IsStereoUnavailable() const;
+
+	/**
+	 * Game thread, from UpdateGameWindow, once the session reports itself lost:
+	 * the compositor thread has parked. Flush rendering (UE may still hold the
+	 * swapchain images as viewport targets), destroy the compositor (thread,
+	 * swapchain, overlay window), then the lost session; the instance stays
+	 * until module shutdown. Under the shell the app exits instead of falling
+	 * back to 2D, because UE's own window stays hidden there.
+	 */
+	void ShutdownCompositorAfterSessionLoss();
+
 	FDisplayXRSession* Session = nullptr;
 	TUniquePtr<FDisplayXRCompositor> Compositor;
 	FVector PlayerViewLocation_GameThread = FVector::ZeroVector;
@@ -197,12 +253,24 @@ private:
 	FPerViewData CachedCenter;
 	bool bInstancedStereoCompiledIn = false;
 	FDisplayXRViewConfig CachedViewConfig;
+	// CachedViewConfig as of the frame the render thread is on: SetupViewFamily
+	// enqueues it ahead of the frame's rendering, so PostRenderViewFamily knows
+	// the mode the frame was drawn in even after the runtime switched modes.
+	// Written and read on the render thread only. Shared so the render command
+	// holds it, not the device.
+	struct FRenderThreadFrameConfig
+	{
+		FDisplayXRViewConfig VC;
+		bool bSet = false;
+	};
+	TSharedRef<FRenderThreadFrameConfig, ESPMode::ThreadSafe> RenderThreadFrameConfig =
+		MakeShared<FRenderThreadFrameConfig, ESPMode::ThreadSafe>();
 
 	// One-shot reallocation trigger: fires true once when compositor becomes ready
 	// so UE re-runs AllocateRenderTargetTextures with the new (swapchain) size.
 	mutable bool bSwapchainRTReallocPending = true;
 
-	// Guards the deferred one-shot compositor creation in UpdateViewport. A
+	// Guards the deferred one-shot compositor creation in UpdateGameWindow. A
 	// member, not a function-local static: a static is process-lifetime, so the
 	// second PIE session in an editor run could never rebuild the compositor.
 	// RearmCompositorCreation() clears it.
@@ -211,11 +279,22 @@ private:
 	// Windows: the move/resize WndProc subclass is removed at play-session end
 	// (ShutdownCompositorForSessionEnd) so it does not outlive the PIE session
 	// on the editor window, and must not be re-installed by a trailing
-	// UpdateViewport before the next session starts. RearmCompositorCreation()
+	// UpdateGameWindow before the next session starts. RearmCompositorCreation()
 	// clears it. Never set in game mode (no session-end notification there).
 	bool bWndProcHookSuppressed = false;
 
-	// Host game window HWND, re-cached each UpdateViewport. Used per-frame in
+	// Set when 3D cannot run: a deferred compositor creation produced no
+	// compositor (Initialize failed: UE not on D3D12, the runtime refused the
+	// device, the session did not start; or no device/window to bind), or the
+	// compositor was torn down after a session loss. Turns stereo off
+	// (IsStereoUnavailable). Only UpdateGameWindow sets it, on the game thread
+	// before the frame's draw, so stereo never flips in the middle of a frame
+	// (the compositor thread flags a loss at any time; see
+	// FDisplayXRSession::IsSessionLost). RearmCompositorCreation() clears it.
+	// Read from any thread like IsStereoEnabled().
+	TAtomic<bool> bStereoUnavailable{false};
+
+	// Host game window HWND, re-cached each UpdateGameWindow. Used per-frame in
 	// ComputeViews to compute window-relative Kooima inputs (eye offset + screen
 	// dims) so the off-axis frustum tracks the window as it moves/resizes.
 	void* GameHWND = nullptr;
@@ -231,10 +310,35 @@ private:
 	// unavailable, so the plugin still produces a valid content region.
 	void CacheWindowSize() const;
 
+	// --- Open on the 3D display (#93) ---
+
+	// A windowed game opens where Windows puts it (the primary monitor), so it
+	// is moved onto the panel once at start. Fullscreen modes need none of
+	// this: UE sizes them from GetHMDMonitorInfo. Stage 0 = not tried yet,
+	// 1 = moved, waiting for the DPI change to settle before the final fit,
+	// 2 = done (or nothing to do).
+	int32 WindowPlacementStage = 0;
+	int32 WindowPlacementFramesLeft = 0;
+	// Step 2 checks a windowed-fullscreen window still covers the panel
+	// (after the DPI change) instead of centring a windowed one.
+	bool bWindowPlacementFillsPanel = false;
+	// SeedGameWindowPosition put -WinX/-WinY on the command line (the game did not).
+	static bool bSeededGameWindowPosition;
+	// After placement: a later switch into windowed fullscreen is checked once.
+	int32 FullscreenFitFrames = 0;
+	bool bFullscreenFitDone = false;
+	void PlaceGameWindowOnDisplay();
+
 	// --- 2D UI per eye tile (game path) — see Docs/DisplayXR/UICompositing.md ---
 
 	// Latched from r.DisplayXR.UIPerEyeTiles at construction.
 	bool bUIPerEyeTiles = true;
+
+	// Latched at construction: the debug canvas (on-screen debug messages, stat
+	// text, the console) is composited flat into every eye tile with the window
+	// UI, instead of UE's default face-locked stereo layer. See GetStereoLayers().
+	bool bDebugCanvasInUILayer = false;
+	TUniquePtr<FDisplayXRDebugCanvasLayers> DebugCanvasLayers;
 
 	// True when this frame's atlas goes through UE's own render target so the
 	// window UI Slate paints can be composited into every eye tile: game path
@@ -252,8 +356,9 @@ private:
 	{
 		FTextureRHIRef Swapchain;
 		TArray<FIntRect> TileRects;
+		FDisplayXRFrameLayout Layout;   // handed to the release, for xrEndFrame
 		bool IsValid() const { return Swapchain.IsValid(); }
-		void Reset() { Swapchain = nullptr; TileRects.Reset(); }
+		void Reset() { Swapchain = nullptr; TileRects.Reset(); Layout = FDisplayXRFrameLayout(); }
 	};
 	mutable FPendingUIComposite PendingUI_RT;
 };

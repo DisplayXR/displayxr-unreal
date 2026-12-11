@@ -13,6 +13,7 @@
 #endif
 
 #include "DisplayXRPlatform.h"
+#include "DisplayXREvents.h"
 #include "Native/dxr_pose_math.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
@@ -126,7 +127,7 @@ bool FDisplayXRSession::Initialize()
 	return true;
 }
 
-void FDisplayXRSession::Shutdown()
+void FDisplayXRSession::DestroySession()
 {
 	// Destroy in REVERSE creation order: spaces are children of the session, so
 	// the session must outlive them. xrDestroySession frees all child spaces, so
@@ -165,6 +166,33 @@ void FDisplayXRSession::Shutdown()
 		}
 		Session = XR_NULL_HANDLE;
 	}
+	SessionState.Store(XR_SESSION_STATE_UNKNOWN);
+
+	// Per-session state: the next session reports its own mode list at begin.
+	{
+		FScopeLock Lock(&RenderingModeLock);
+		RenderingModes.Reset();
+	}
+	// A request still pending at the teardown has no session to answer it.
+	PendingModeRequest.Store(-1);
+}
+
+void FDisplayXRSession::Shutdown()
+{
+	// Runtime already unloaded (a failed Initialize): nothing can be called
+	// into it, so only forget the handles (#98).
+	if (!xrGetInstanceProcAddrFunc)
+	{
+		ViewSpace = XR_NULL_HANDLE;
+		Session = XR_NULL_HANDLE;
+		Instance = XR_NULL_HANDLE;
+		UnloadOpenXRLoader();
+		bActive = false;
+		bSessionRunning.Store(false);
+		return;
+	}
+
+	DestroySession();
 
 	if (Instance != XR_NULL_HANDLE)
 	{
@@ -784,10 +812,21 @@ bool FDisplayXRSession::CreateInstance()
 
 	XrSystemGetInfo SystemGetInfo = {XR_TYPE_SYSTEM_GET_INFO};
 	SystemGetInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
-	Result = xrGetSystemFunc(Instance, &SystemGetInfo, &SystemId);
+	Result = xrGetSystemFunc ? xrGetSystemFunc(Instance, &SystemGetInfo, &SystemId) : XR_ERROR_FUNCTION_UNSUPPORTED;
 	if (!XR_SUCCEEDED(Result))
 	{
 		UE_LOG(LogDisplayXRSession, Error, TEXT("DisplayXR Session: xrGetSystem failed (%d)"), (int)Result);
+		// The caller unloads the runtime next, so destroy the instance now: a
+		// handle left behind would be torn down at exit through a null
+		// xrGetInstanceProcAddr (#98).
+		PFN_xrDestroyInstance xrDestroyInstanceFunc = nullptr;
+		xrGetInstanceProcAddrFunc(Instance, "xrDestroyInstance", (PFN_xrVoidFunction*)&xrDestroyInstanceFunc);
+		if (xrDestroyInstanceFunc)
+		{
+			xrDestroyInstanceFunc(Instance);
+		}
+		Instance = XR_NULL_HANDLE;
+		SystemId = XR_NULL_SYSTEM_ID;
 		return false;
 	}
 
@@ -812,6 +851,23 @@ void FDisplayXRSession::QueryDisplayInfo()
 	XrSystemProperties SystemProps = {XR_TYPE_SYSTEM_PROPERTIES};
 	XrDisplayInfoDXR DisplayInfoExt = {};
 	DisplayInfoExt.type = (XrStructureType)XR_TYPE_DISPLAY_INFO_DXR;
+
+	// Where the panel sits on the desktop, so the game window can open there
+	// (#93). Chain both the v16 origin and the v18 full info behind the display
+	// info, as the Unity plug-in does: both belong to the enabled
+	// XR_DXR_display_info, and a runtime skips a struct of its own extension
+	// that is newer than it. Sentinels first: an older runtime leaves the fields
+	// untouched, and (0,0) is a real answer (a panel that is the primary).
+	XrDisplayDesktopPositionDXR DesktopPos = {};
+	DesktopPos.type = (XrStructureType)XR_TYPE_DISPLAY_DESKTOP_POSITION_DXR;
+	DesktopPos.left = INT32_MIN;
+	DesktopPos.top = INT32_MIN;
+	XrDisplayDesktopInfoDXR DesktopInfo = {};
+	DesktopInfo.type = (XrStructureType)XR_TYPE_DISPLAY_DESKTOP_INFO_DXR;
+	DesktopInfo.desktopRect.offset.x = INT32_MIN;
+	DesktopInfo.desktopRect.offset.y = INT32_MIN;
+	DesktopPos.next = &DesktopInfo;
+	DisplayInfoExt.next = &DesktopPos;
 	// XR_EXT_hand_tracking system support rides the same query, chained in
 	// front of the display info (only when the extension was enabled — an
 	// unknown struct type in the chain is a validation failure).
@@ -853,6 +909,40 @@ void FDisplayXRSession::QueryDisplayInfo()
 		UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: Display %.3f x %.3f m, %d x %d px"),
 			DisplayInfo.DisplayWidthMeters, DisplayInfo.DisplayHeightMeters,
 			DisplayInfo.DisplayPixelWidth, DisplayInfo.DisplayPixelHeight);
+
+		FDisplayXRDesktopPlacement& P = DesktopPlacement;
+		P = FDisplayXRDesktopPlacement();
+		if (DesktopInfo.desktopRect.offset.x != INT32_MIN && DesktopInfo.desktopRect.offset.y != INT32_MIN
+			&& DesktopInfo.desktopRect.extent.width > 0 && DesktopInfo.desktopRect.extent.height > 0)
+		{
+			P.bHasOrigin = true;
+			P.bHasFullInfo = true;
+			P.Origin = FIntPoint(DesktopInfo.desktopRect.offset.x, DesktopInfo.desktopRect.offset.y);
+			P.Size = FIntPoint(DesktopInfo.desktopRect.extent.width, DesktopInfo.desktopRect.extent.height);
+			P.bIsPrimary = DesktopInfo.isPrimary == XR_TRUE;
+			P.bPanelConfirmed = DesktopInfo.isPanelConfirmed == XR_TRUE;
+			DesktopInfo.deviceName[XR_MAX_DISPLAY_DEVICE_NAME_SIZE_DXR - 1] = 0;
+			P.DeviceName = UTF8_TO_TCHAR(DesktopInfo.deviceName);
+			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: panel monitor '%s' at %d,%d, %dx%d px (primary %d, 3D panel confirmed %d)"),
+				*P.DeviceName, P.Origin.X, P.Origin.Y, P.Size.X, P.Size.Y, (int)P.bIsPrimary, (int)P.bPanelConfirmed);
+		}
+		else if (DesktopPos.left == 0 && DesktopPos.top == 0)
+		{
+			// v16: (0, 0) means the primary monitor or an unknown position.
+			// Either way there is nowhere better to move the window.
+			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: panel origin 0,0 (the primary monitor, or unknown)"));
+		}
+		else if (DesktopPos.left != INT32_MIN && DesktopPos.top != INT32_MIN)
+		{
+			P.bHasOrigin = true;
+			P.Origin = FIntPoint(DesktopPos.left, DesktopPos.top);
+			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: panel origin at %d,%d (runtime without the full desktop info)"),
+				P.Origin.X, P.Origin.Y);
+		}
+		else
+		{
+			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: the runtime gave no panel position"));
+		}
 	}
 }
 
@@ -955,6 +1045,7 @@ void FDisplayXRSession::ApplyRenderingMode_Locked(const XrDisplayRenderingModeIn
 		VC.DisplayPixelH = (int32)(M.viewHeightPixels / M.viewScaleY);
 	}
 	ViewConfigReadIndex.Store(WriteIdx);
+	AppliedModeIndex = (int32)M.modeIndex;
 
 	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s — mode %u '%s' (%s): %dx%d tiles, scale %.2fx%.2f, display %dx%d px"),
 		Why, M.modeIndex, ANSI_TO_TCHAR(M.modeName), M.hardwareDisplay3D ? TEXT("3D") : TEXT("2D"),
@@ -1086,6 +1177,8 @@ bool FDisplayXRSession::CreateSession()
 	// Resolve extension function pointers
 	xrGetInstanceProcAddrFunc(Instance, "xrRequestDisplayModeDXR",
 		(PFN_xrVoidFunction*)&xrRequestDisplayModeFunc);
+	xrGetInstanceProcAddrFunc(Instance, "xrRequestDisplayRenderingModeDXR",
+		(PFN_xrVoidFunction*)&xrRequestDisplayRenderingModeFunc);
 	xrGetInstanceProcAddrFunc(Instance, "xrEnumerateDisplayRenderingModesDXR",
 		(PFN_xrVoidFunction*)&xrEnumerateDisplayRenderingModesFunc);
 	xrGetInstanceProcAddrFunc(Instance, "xrCaptureAtlasDXR",
@@ -1444,21 +1537,10 @@ void FDisplayXRSession::LocateViews()
 	}
 }
 
-void FDisplayXRSession::UpdateViewConfigFromDisplayMode(bool bMode3D)
+void FDisplayXRSession::ApplyPreTableLayout(bool bMode3D)
 {
-	FScopeLock Lock(&RenderingModeLock);
-
-	// The layout of the requested kind as the runtime enumerated it. Mode 1's
-	// 3D kind is a per-driver setting (ADR-065): 2x1 at half scale, a 2x2
-	// grid, ... so it is never assumed. The runtime's rendering-mode event
-	// follows and re-reads the table (PumpEvents).
-	if (const XrDisplayRenderingModeInfoDXR* M = FindModeForKind(RenderingModes, bMode3D))
-	{
-		ApplyRenderingMode_Locked(*M, bMode3D ? TEXT("Requested 3D") : TEXT("Requested 2D"));
-		return;
-	}
-
-	// No mode table (enumeration unavailable): the pre-ADR-065 defaults.
+	// Caller holds RenderingModeLock. Only reached when the runtime has no mode
+	// table (no xrEnumerateDisplayRenderingModesDXR), so the pre-ADR-065 defaults.
 	const int32 ReadIdx = ViewConfigReadIndex.Load();
 	const FDisplayXRViewConfig& Current = ViewConfigBuffer[ReadIdx];
 
@@ -1522,19 +1604,103 @@ bool FDisplayXRSession::GetViewData(int32 ViewIndex, FVector& OutPos, FQuat& Out
 
 bool FDisplayXRSession::RequestDisplayMode(bool bMode3D)
 {
-	if (xrRequestDisplayModeFunc && Session != XR_NULL_HANDLE)
+	if (Session == XR_NULL_HANDLE)
 	{
-		XrDisplayModeDXR Mode = bMode3D ? XR_DISPLAY_MODE_3D_DXR : XR_DISPLAY_MODE_2D_DXR;
-		XrResult Result = xrRequestDisplayModeFunc(Session, Mode);
-		if (XR_SUCCEEDED(Result))
+		return false;
+	}
+	const TCHAR* Kind = bMode3D ? TEXT("3D") : TEXT("2D");
+
+	// Both calls only forward the request: the runtime returns XR_SUCCESS at
+	// call time and answers later with XrEventDataRenderingModeChangedDXR (the
+	// layout follows it in PumpEvents) or XrEventDataDisplayModeRequestDeniedDXR
+	// (XR_DXR_display_info v17). So the view config is never touched here.
+	int32 ModeIndex = -1;
+	bool bHaveTable = false;
+	bool bAlreadyActive = false;
+	{
+		FScopeLock Lock(&RenderingModeLock);
+		bHaveTable = RenderingModes.Num() > 0;
+		if (const XrDisplayRenderingModeInfoDXR* M = FindModeForKind(RenderingModes, bMode3D))
 		{
-			UpdateViewConfigFromDisplayMode(bMode3D);
-			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: Display mode set to %s"),
-				bMode3D ? TEXT("3D") : TEXT("2D"));
-			return true;
+			ModeIndex = (int32)M->modeIndex;
+			// Only when nothing is in flight: after a 3D request that has not
+			// been answered yet, a 2D request must still go out, or the 3D
+			// switch would land after it and win.
+			bAlreadyActive = ModeIndex == AppliedModeIndex && PendingModeRequest.Load() < 0;
 		}
 	}
-	return false;
+
+	if (!bHaveTable)
+	{
+		// Runtime without a mode table: xrRequestDisplayModeDXR is still the
+		// mode switch there, and no mode event follows (the old behaviour).
+		if (!xrRequestDisplayModeFunc)
+		{
+			return false;
+		}
+		const XrResult Result = xrRequestDisplayModeFunc(Session, bMode3D ? XR_DISPLAY_MODE_3D_DXR : XR_DISPLAY_MODE_2D_DXR);
+		if (!XR_SUCCEEDED(Result))
+		{
+			UE_LOG(LogDisplayXRSession, Warning, TEXT("DisplayXR Session: %s request failed (%d)"), Kind, (int)Result);
+			return false;
+		}
+		{
+			FScopeLock Lock(&RenderingModeLock);
+			ApplyPreTableLayout(bMode3D);
+		}
+		UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s requested (runtime without a mode table: fixed layout applied)"), Kind);
+		// No event follows on such a runtime: the switch is the answer.
+		UDisplayXREventsSubsystem::BroadcastDisplayModeChanged(bMode3D);
+		return true;
+	}
+
+	if (bAlreadyActive)
+	{
+		// The runtime sends a mode-changed event only for an actual change, so
+		// a request for the current mode would get no answer. Answer it here,
+		// and still send the hardware state below in case the lens differs.
+		// Nothing is left pending: this request has had its answer.
+		PendingModeRequest.Store(-1);
+		UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s requested: rendering mode %d is already active"), Kind, ModeIndex);
+		UDisplayXREventsSubsystem::BroadcastDisplayModeChanged(bMode3D);
+		if (xrRequestDisplayModeFunc)
+		{
+			xrRequestDisplayModeFunc(Session, bMode3D ? XR_DISPLAY_MODE_3D_DXR : XR_DISPLAY_MODE_2D_DXR);
+		}
+		return true;
+	}
+
+	bool bSent = false;
+	PendingModeRequest.Store(bMode3D ? 1 : 0);
+
+	// 1. The rendering mode of that kind: layout, view count and the default
+	//    hardware state. This is what turns the game's content 2D or 3D.
+	if (ModeIndex >= 0 && xrRequestDisplayRenderingModeFunc)
+	{
+		const XrResult Result = xrRequestDisplayRenderingModeFunc(Session, (uint32_t)ModeIndex);
+		UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s requested: rendering mode %d (%d); waiting for the runtime's answer"),
+			Kind, ModeIndex, (int)Result);
+		bSent |= XR_SUCCEEDED(Result);
+	}
+	else
+	{
+		UE_LOG(LogDisplayXRSession, Warning, TEXT("DisplayXR Session: %s requested, but the runtime lists no %s rendering mode%s; only the display hardware is switched"),
+			Kind, Kind, xrRequestDisplayRenderingModeFunc ? TEXT("") : TEXT(" request function"));
+	}
+
+	// 2. The hardware state as well (the lens), as the Unity plug-in does by
+	//    default. Sent after the mode request, whose default it then confirms.
+	if (xrRequestDisplayModeFunc)
+	{
+		const XrResult Result = xrRequestDisplayModeFunc(Session, bMode3D ? XR_DISPLAY_MODE_3D_DXR : XR_DISPLAY_MODE_2D_DXR);
+		bSent |= XR_SUCCEEDED(Result);
+	}
+
+	if (!bSent)
+	{
+		PendingModeRequest.Store(-1);
+	}
+	return bSent;
 }
 
 bool FDisplayXRSession::CaptureAtlas(const FString& PathPrefixUtf8, bool bProjectionOnly)
@@ -1623,40 +1789,18 @@ bool FDisplayXRSession::CreateSessionWithGraphics(void* D3DDevice, void* Command
 		// Destroy existing bare session to replace with graphics-bound session
 		UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: Destroying existing session to create one with graphics binding"));
 
-		// xrEndSession only from STOPPING (it used to be called from any
-		// running state, where the runtime rejects it with
-		// XR_ERROR_SESSION_NOT_STOPPING).
-		EndRunningSessionBeforeDestroy();
+		// Same teardown as after a loss: children first, end a running session
+		// (only from STOPPING), destroy, reset the per-session state.
+		DestroySession();
+	}
 
-		// Hand trackers and action spaces are children of the session being torn down.
-		DestroyHandTrackers();
-		Controllers->OnSessionDestroying();
-
-		if (ViewSpace != XR_NULL_HANDLE)
-		{
-			PFN_xrDestroySpace xrDestroySpaceFunc = nullptr;
-			xrGetInstanceProcAddrFunc(Instance, "xrDestroySpace",
-				(PFN_xrVoidFunction*)&xrDestroySpaceFunc);
-			if (xrDestroySpaceFunc)
-			{
-				xrDestroySpaceFunc(ViewSpace);
-			}
-			ViewSpace = XR_NULL_HANDLE;
-		}
-
-		PFN_xrDestroySession xrDestroySessionFunc = nullptr;
-		xrGetInstanceProcAddrFunc(Instance, "xrDestroySession",
-			(PFN_xrVoidFunction*)&xrDestroySessionFunc);
-		if (xrDestroySessionFunc)
-		{
-			xrDestroySessionFunc(Session);
-		}
-		Session = XR_NULL_HANDLE;
-		SessionState.Store(XR_SESSION_STATE_UNKNOWN);
-		{
-			FScopeLock Lock(&RenderingModeLock);
-			RenderingModes.Reset();
-		}
+	// The instance is not re-created after a loss: every call on it fails, so
+	// say why instead of a bare xrCreateSession error.
+	if (bInstanceLost.Load())
+	{
+		UE_LOG(LogDisplayXRSession, Warning,
+			TEXT("DisplayXR Session: the runtime instance was lost earlier in this run (did the DisplayXR service stop?): no 3D until the app is restarted"));
+		return false;
 	}
 
 	if (Instance == XR_NULL_HANDLE || !xrGetInstanceProcAddrFunc)
@@ -1749,6 +1893,9 @@ bool FDisplayXRSession::CreateSessionWithGraphics(void* D3DDevice, void* Command
 	}
 	bTextureModeBound = (WindowHandle != nullptr && SharedTextureHandle != nullptr);
 	bParkedForRebind.Store(false);
+	// A new session (the editor's next play session after a loss): not lost.
+	bSessionLost.Store(false);
+	bRestartWarming = false;
 
 	// Create reference space
 	PFN_xrCreateReferenceSpace xrCreateReferenceSpaceFunc = nullptr;
@@ -1766,6 +1913,8 @@ bool FDisplayXRSession::CreateSessionWithGraphics(void* D3DDevice, void* Command
 	// Resolve extension function pointers
 	xrGetInstanceProcAddrFunc(Instance, "xrRequestDisplayModeDXR",
 		(PFN_xrVoidFunction*)&xrRequestDisplayModeFunc);
+	xrGetInstanceProcAddrFunc(Instance, "xrRequestDisplayRenderingModeDXR",
+		(PFN_xrVoidFunction*)&xrRequestDisplayRenderingModeFunc);
 	xrGetInstanceProcAddrFunc(Instance, "xrEnumerateDisplayRenderingModesDXR",
 		(PFN_xrVoidFunction*)&xrEnumerateDisplayRenderingModesFunc);
 	xrGetInstanceProcAddrFunc(Instance, "xrCaptureAtlasDXR",
@@ -1947,28 +2096,86 @@ void FDisplayXRSession::PumpEvents()
 	// XR_EVENT_UNAVAILABLE (a POSITIVE/"succeeded" code) when the queue is empty,
 	// so XR_SUCCEEDED would spin this thread forever.
 	XrEventDataBuffer EventData = {XR_TYPE_EVENT_DATA_BUFFER};
-	while (xrPollEventFunc(Instance, &EventData) == XR_SUCCESS)
+	XrResult PollResult = XR_SUCCESS;
+	while ((PollResult = xrPollEventFunc(Instance, &EventData)) == XR_SUCCESS)
 	{
 		if (EventData.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED)
 		{
 			auto* SC = (XrEventDataSessionStateChanged*)&EventData;
 			SessionState.Store(SC->state);
+			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: session state -> %d"), (int)SC->state);
 
 			if (SC->state == XR_SESSION_STATE_STOPPING)
 			{
-				// End the session and park the compositor loop. Final teardown
-				// (xrDestroySession) happens in Shutdown() on the game thread,
-				// serialized after StopCompositorThread() joins this thread.
+				// End the session and park the compositor loop. The runtime then
+				// posts IDLE and either EXITING (it asked the app to exit: the
+				// shell's close, the window's close) or READY (begin again,
+				// below). xrDestroySession happens in Shutdown() on the game
+				// thread, serialized after StopCompositorThread() joins this
+				// thread.
 				if (!xrEndSessionFunc)
 				{
 					xrGetInstanceProcAddrFunc(Instance, "xrEndSession", (PFN_xrVoidFunction*)&xrEndSessionFunc);
 				}
+				XrResult EndResult = XR_ERROR_FUNCTION_UNSUPPORTED;
 				if (xrEndSessionFunc)
 				{
-					xrEndSessionFunc(Session);
+					EndResult = xrEndSessionFunc(Session);
 				}
 				bSessionRunning.Store(false);
-				UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: STOPPING — session ended, frame loop parked"));
+				bRestartWarming = false;
+				UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: STOPPING — session ended (%d), frame loop parked"), (int)EndResult);
+			}
+			else if (SC->state == XR_SESSION_STATE_READY)
+			{
+				// READY after a stop: the runtime wants the session running
+				// again (OpenXR: READY -> xrBeginSession). The first READY,
+				// right after xrCreateSession, is drained and begun by
+				// CreateSessionWithGraphics before this thread exists, so this
+				// is only ever a restart. Begun here, on the thread that owns
+				// the frame calls; the frame loop stays parked and submits empty
+				// frames until the state reaches VISIBLE (IsRestartWarming), as
+				// the warm-up at session creation does, so the image handshake
+				// starts clean.
+				if (!bSessionRunning.Load() && !bRestartWarming && !bExitRequested && !bSessionLost.Load())
+				{
+					PFN_xrBeginSession BeginSessionFunc = nullptr;
+					xrGetInstanceProcAddrFunc(Instance, "xrBeginSession", (PFN_xrVoidFunction*)&BeginSessionFunc);
+					XrSessionBeginInfo BeginInfo = {XR_TYPE_SESSION_BEGIN_INFO};
+					// The same type as the first begin (CreateSessionWithGraphics);
+					// see DisplayXRMaxSubmittedViews.
+					BeginInfo.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+					const XrResult BeginResult = BeginSessionFunc
+						? BeginSessionFunc(Session, &BeginInfo) : XR_ERROR_FUNCTION_UNSUPPORTED;
+					if (XR_SUCCEEDED(BeginResult))
+					{
+						bRestartWarming = true;
+						RestartWarmFramesLeft = 60;
+						UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: READY — session begun again, warming up"));
+					}
+					else
+					{
+						UE_LOG(LogDisplayXRSession, Warning, TEXT("DisplayXR Session: READY — xrBeginSession failed (%d); frame loop stays parked"), (int)BeginResult);
+					}
+				}
+			}
+			else if (SC->state == XR_SESSION_STATE_VISIBLE || SC->state == XR_SESSION_STATE_FOCUSED)
+			{
+				// A restarted session is warm: hand the frame loop back to UE.
+				if (bRestartWarming)
+				{
+					bRestartWarming = false;
+					bSessionRunning.Store(true);
+					UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: session running again (state %d)"), (int)SC->state);
+				}
+			}
+			else if (SC->state == XR_SESSION_STATE_LOSS_PENDING)
+			{
+				// The session is being lost (in-process: the compositor's
+				// display device was removed or reset). OpenXR: destroy it.
+				// Done on the game thread once the compositor is gone
+				// (FDisplayXRDevice); until then the frame loop stays parked.
+				MarkSessionLost(TEXT("LOSS_PENDING"));
 			}
 			else if (SC->state == XR_SESSION_STATE_EXITING)
 			{
@@ -1979,6 +2186,7 @@ void FDisplayXRSession::PumpEvents()
 				// exits, instead of spinning a parked, session-less frame loop
 				// forever (the teardown "hang"). Guarded to request exit once.
 				bSessionRunning.Store(false);
+				bRestartWarming = false;
 				if (!bExitRequested)
 				{
 					bExitRequested = true;
@@ -2002,6 +2210,56 @@ void FDisplayXRSession::PumpEvents()
 			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: rendering mode changed %u -> %u"),
 				RM->previousModeIndex, RM->currentModeIndex);
 			RefreshRenderingModes((int32)RM->currentModeIndex, TEXT("Following the runtime's mode change"));
+
+			// Tell the game (any 2D/3D change, its own request or not).
+			bool bKnown = false;
+			bool bNow3D = false;
+			{
+				FScopeLock Lock(&RenderingModeLock);
+				if (const XrDisplayRenderingModeInfoDXR* M = FindModeByIndex(RenderingModes, (int32)RM->currentModeIndex))
+				{
+					bKnown = true;
+					bNow3D = M->hardwareDisplay3D && M->viewCount >= 2;
+				}
+			}
+			if (bKnown)
+			{
+				// CompareExchange: a request the game makes meanwhile stays pending.
+				int32 Answered = bNow3D ? 1 : 0;
+				PendingModeRequest.CompareExchange(Answered, -1);
+				UDisplayXREventsSubsystem::BroadcastDisplayModeChanged(bNow3D);
+			}
+		}
+		else if (EventData.type == (XrStructureType)XR_TYPE_EVENT_DATA_DISPLAY_MODE_REQUEST_DENIED_DXR)
+		{
+			// The only answer a denied request gets (v17): the runtime does not
+			// queue it for later. One RequestDisplayMode can send two calls and
+			// so get two denials, and an earlier request's denial can arrive
+			// after the game has asked again. The kind comes from the event
+			// itself, and the game hears only about the request still pending
+			// (the latest), once.
+			const auto* DE = (const XrEventDataDisplayModeRequestDeniedDXR*)&EventData;
+			const EDisplayXRModeDenialReason Reason = UDisplayXREventsSubsystem::ReasonFromRuntime((int32)DE->reason);
+			UE_LOG(LogDisplayXRSession, Warning, TEXT("DisplayXR Session: display mode request denied: %s (mode %d, hardware %d)"),
+				*UEnum::GetValueAsString(Reason), (int32)DE->requestedModeIndex, DE->requestedHardware3D);
+			int32 DeniedKind = -1;
+			if (DE->requestedHardware3D >= 0)
+			{
+				DeniedKind = DE->requestedHardware3D != 0 ? 1 : 0;
+			}
+			else if (DE->requestedModeIndex != XR_DISPLAY_MODE_INDEX_NONE_DXR)
+			{
+				FScopeLock Lock(&RenderingModeLock);
+				if (const XrDisplayRenderingModeInfoDXR* M = FindModeByIndex(RenderingModes, (int32)DE->requestedModeIndex))
+				{
+					DeniedKind = (M->hardwareDisplay3D && M->viewCount >= 2) ? 1 : 0;
+				}
+			}
+			int32 Expected = DeniedKind;
+			if (DeniedKind >= 0 && PendingModeRequest.CompareExchange(Expected, -1))
+			{
+				UDisplayXREventsSubsystem::BroadcastDisplayModeRequestDenied(DeniedKind == 1, Reason);
+			}
 		}
 		else if (EventData.type == (XrStructureType)XR_TYPE_EVENT_DATA_HARDWARE_DISPLAY_STATE_CHANGED_DXR)
 		{
@@ -2016,8 +2274,52 @@ void FDisplayXRSession::PumpEvents()
 			const auto* HS = (const XrEventDataHardwareDisplayStateChangedDXR*)&EventData;
 			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: display hardware is now in %s (the tile layout follows the rendering mode, not this)"),
 				HS->hardwareDisplay3D ? TEXT("3D") : TEXT("2D"));
+			// The hardware part of our own request took: nothing is pending.
+			int32 Answered = HS->hardwareDisplay3D ? 1 : 0;
+			PendingModeRequest.CompareExchange(Answered, -1);
+		}
+		else if (EventData.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING)
+		{
+			// The instance is going away, and the session with it.
+			MarkSessionLost(TEXT("instance loss pending"), /*bInstance=*/true);
 		}
 		EventData = {XR_TYPE_EVENT_DATA_BUFFER};
+	}
+
+	// The runtime's IPC client posts no loss event when the service dies: every
+	// call, this one included, returns XR_ERROR_INSTANCE_LOST.
+	if (PollResult == XR_ERROR_INSTANCE_LOST)
+	{
+		MarkSessionLost(TEXT("xrPollEvent: XR_ERROR_INSTANCE_LOST"), /*bInstance=*/true);
+	}
+}
+
+void FDisplayXRSession::OnRestartWarmFrame()
+{
+	if (bRestartWarming && --RestartWarmFramesLeft <= 0)
+	{
+		// As at session creation: non-fatal, the poll keeps advancing the state
+		// and the first frames may be empty until VISIBLE.
+		bRestartWarming = false;
+		bSessionRunning.Store(true);
+		UE_LOG(LogDisplayXRSession, Warning,
+			TEXT("DisplayXR Session: restarted session did not reach VISIBLE (state %d); running anyway, relying on the compositor-thread poll"),
+			(int)SessionState.Load());
+	}
+}
+
+void FDisplayXRSession::MarkSessionLost(const TCHAR* Why, bool bInstance)
+{
+	if (bInstance)
+	{
+		bInstanceLost.Store(true);
+	}
+	bSessionRunning.Store(false);
+	bRestartWarming = false;
+	if (!bSessionLost.Exchange(true))
+	{
+		UE_LOG(LogDisplayXRSession, Warning,
+			TEXT("DisplayXR Session: session lost (%s) — frame loop parked; the device falls back to 2D"), Why);
 	}
 }
 

@@ -79,14 +79,13 @@ struct FDisplayXRViewConfig
 	int32 GetTileCount() const { return TileColumns * TileRows; }
 
 	/**
-	 * Views this plug-in submits to xrEndFrame for this mode: the tile count
-	 * clamped to DisplayXRMaxSubmittedViews.
+	 * Views that carry content in a frame of this mode: the tile count
+	 * clamped to DisplayXRMaxSubmittedViews, so 1 in a 1-tile (2D) mode.
 	 *
-	 * The lower bound of 1 is deliberate and is NOT the same as
-	 * GetDesiredNumberOfViews' floor of 2: in a 1-tile (2D) mode we submit a
-	 * single view, which the runtime accepts because we enable
-	 * XR_DXR_display_info and the active mode is itself 1-view (the
-	 * extension-scoped relaxation in the runtime's view-configuration model).
+	 * xrEndFrame always declares DisplayXRMaxSubmittedViews views (the
+	 * PRIMARY_STEREO count); in a 2D frame view 1 repeats view 0. Declaring a
+	 * single view is accepted only while a 1-view mode is active, and a 2D
+	 * frame can still be in flight after the runtime switched to 3D.
 	 */
 	int32 GetSubmittedViewCount() const
 	{
@@ -159,6 +158,30 @@ struct FDisplayXRRigRaw
 };
 
 /**
+ * Where the 3D panel sits on the desktop (XR_DXR_display_info v16 / v18),
+ * read once at init with the display info. Physical virtual-desktop pixels,
+ * top-down, origin at the primary monitor's top-left: the space a
+ * per-monitor-DPI-aware process (UE's default) places windows in.
+ */
+struct FDisplayXRDesktopPlacement
+{
+	/** The runtime answered with a position (v16 origin or v18 rect). (0,0) is a
+	 *  real answer (a panel that is the primary monitor), so this flag, not the
+	 *  value, says whether there is one. */
+	bool bHasOrigin = false;
+	/** v18 answered: Size, bIsPrimary, bPanelConfirmed and DeviceName are valid. */
+	bool bHasFullInfo = false;
+	FIntPoint Origin = FIntPoint::ZeroValue;
+	/** The monitor's current desktop mode (v18). Zero when only v16 answered. */
+	FIntPoint Size = FIntPoint::ZeroValue;
+	bool bIsPrimary = false;
+	/** v18: the runtime really located a 3D panel there (false = fallback to the
+	 *  primary monitor, e.g. sim_display). */
+	bool bPanelConfirmed = false;
+	FString DeviceName;
+};
+
+/**
  * Cross-platform direct OpenXR session manager.
  *
  * Loads the DisplayXR OpenXR runtime directly (via LoadLibraryW on Windows,
@@ -195,9 +218,59 @@ public:
 	 * the compositor thread (serialized with xrWaitFrame/Begin/End) — polling on
 	 * the game thread while the compositor thread is mid-frame deadlocks the
 	 * in-process native compositor. Handles XR_SESSION_STATE_STOPPING by ending
-	 * the session and parking the frame loop. No-op until the session exists.
+	 * the session and parking the frame loop, READY after that by beginning it
+	 * again (see IsRestartWarming), and LOSS_PENDING / instance loss by parking
+	 * it for good (see IsSessionLost). No-op until the session exists.
 	 */
 	void PumpEvents();
+
+	/**
+	 * True between the xrBeginSession of a session that was stopped and begun
+	 * again (READY in PumpEvents) and its first VISIBLE/FOCUSED. The compositor
+	 * thread submits empty frames meanwhile (the runtime only advances the
+	 * state through frames) and calls OnRestartWarmFrame after each; the game
+	 * thread gets no image until IsSessionRunning. Compositor thread only.
+	 */
+	bool IsRestartWarming() const { return bRestartWarming; }
+
+	/** Compositor thread, after each empty warm-up frame: gives up waiting for
+	 *  VISIBLE after as many frames as the warm-up at session creation, and
+	 *  marks the session running anyway (the poll keeps advancing it). */
+	void OnRestartWarmFrame();
+
+	/**
+	 * True once the runtime reported this session or its instance lost:
+	 * XR_SESSION_STATE_LOSS_PENDING, XrEventDataInstanceLossPending, or
+	 * XR_ERROR_SESSION_LOST / XR_ERROR_INSTANCE_LOST from a frame call or
+	 * xrPollEvent (the runtime's IPC client reports a dead service only that
+	 * way). The frame loop stays parked from then on; the device tears the
+	 * compositor down and renders 2D. Cleared when a new session is created.
+	 * Any thread.
+	 */
+	bool IsSessionLost() const { return bSessionLost.Load(); }
+
+	/**
+	 * True once the loss was of the instance (XrEventDataInstanceLossPending,
+	 * or XR_ERROR_INSTANCE_LOST: over IPC, the service stopped). The instance is
+	 * not re-created, so no later session can start in this process. Never
+	 * cleared. Any thread.
+	 */
+	bool IsInstanceLost() const { return bInstanceLost.Load(); }
+
+	/** Compositor thread: flag the loss (see IsSessionLost) and park the frame
+	 *  loop. Why names the source, for the log; bInstance marks an instance
+	 *  loss (see IsInstanceLost). Idempotent. */
+	void MarkSessionLost(const TCHAR* Why, bool bInstance = false);
+
+	/**
+	 * Destroy the session and its children (hand trackers, action spaces, view
+	 * space), ending it first if it is still running; the instance stays. The
+	 * mode table and a RequestDisplayMode still waiting for its answer go with
+	 * it. Game thread, with no compositor thread running: Shutdown (after its
+	 * runtime-unloaded check), and the device after a loss once the compositor
+	 * is gone.
+	 */
+	void DestroySession();
 
 	/** Check if the session is active (instance created, display info available). */
 	bool IsActive() const { return bActive; }
@@ -209,6 +282,9 @@ public:
 
 	/** Get display info (written once at init). */
 	FDisplayXRDisplayInfo GetDisplayInfo() const { return DisplayInfo; }
+
+	/** Where the 3D panel sits on the desktop (written once at init). */
+	FDisplayXRDesktopPlacement GetDesktopPlacement() const { return DesktopPlacement; }
 
 	/** Get current view config (tile layout, driven by display mode). */
 	FDisplayXRViewConfig GetViewConfig() const;
@@ -230,9 +306,12 @@ public:
 	 *  Returns false if ViewIndex is out of range. */
 	bool GetViewData(int32 ViewIndex, FVector& OutPos, FQuat& OutOrient, XrFovf& OutFov) const;
 
-	/** Request 2D or 3D display mode. Updates ViewConfig on success. Exported:
-	 *  the editor module calls this (via FDisplayXRPlatform's inline helper) to
-	 *  hand the panel back to 2D when a PIE session ends. */
+	/** Request the 2D or the 3D rendering mode (and the matching hardware
+	 *  state). Returns true when the request was sent. It does NOT change the
+	 *  view config: the runtime answers later with a rendering-mode-changed
+	 *  event (PumpEvents applies the new layout) or a request-denied event.
+	 *  Exported: the editor module calls this (via FDisplayXRPlatform's inline
+	 *  helper) to hand the panel back to 2D when a PIE session ends. */
 	DISPLAYXRCORE_API bool RequestDisplayMode(bool bMode3D);
 
 	/**
@@ -388,9 +467,10 @@ private:
 	 *  follow it: the mode whose modeIndex is PreferModeIndex if it is in the
 	 *  table, else the active one. Any thread. */
 	void RefreshRenderingModes(int32 PreferModeIndex, const TCHAR* Why);
-	/** After our own successful xrRequestDisplayModeDXR: take the layout from
-	 *  the cached table (the 3D or the 2D entry), not a hard-coded 2x1 grid. */
-	void UpdateViewConfigFromDisplayMode(bool bMode3D);
+	/** Runtimes without a mode table only: xrRequestDisplayModeDXR still
+	 *  switched the rendering mode there and no mode event follows, so the
+	 *  plug-in sets the old fixed layout itself (2x1 at half scale, or 1x1). */
+	void ApplyPreTableLayout(bool bMode3D);
 	/** Publish M's tile grid and view scale as the view config. Caller holds
 	 *  RenderingModeLock. */
 	void ApplyRenderingMode_Locked(const XrDisplayRenderingModeInfoDXR& M, const TCHAR* Why);
@@ -434,6 +514,15 @@ private:
 	// Set once when XR_SESSION_STATE_EXITING is handled, so the app requests
 	// engine exit exactly once (PumpEvents runs every parked-loop iteration).
 	bool bExitRequested = false;
+	// A stopped session begun again, not yet VISIBLE (IsRestartWarming), and
+	// the empty frames it may still take. Compositor thread only.
+	bool bRestartWarming = false;
+	int32 RestartWarmFramesLeft = 0;
+	// Written by the compositor thread (MarkSessionLost) and by
+	// CreateSessionWithGraphics; read by the game thread (the device).
+	TAtomic<bool> bSessionLost{false};
+	// Set with bSessionLost when the instance went too (IsInstanceLost).
+	TAtomic<bool> bInstanceLost{false};
 	// XR_DXR_view_rig availability, probed before xrCreateInstance.
 	bool bHasViewRig = false;
 	// Its advertised extensionVersion (0 = absent). Gates ONLY the rig-scoped
@@ -461,7 +550,13 @@ private:
 	// Function pointers (resolved via xrGetInstanceProcAddr)
 	PFN_xrGetInstanceProcAddr xrGetInstanceProcAddrFunc = nullptr;
 	PFN_xrRequestDisplayModeDXR xrRequestDisplayModeFunc = nullptr;
+	PFN_xrRequestDisplayRenderingModeDXR xrRequestDisplayRenderingModeFunc = nullptr;
 	PFN_xrEnumerateDisplayRenderingModesDXR xrEnumerateDisplayRenderingModesFunc = nullptr;
+	// The kind of the last RequestDisplayMode still waiting for the runtime's
+	// answer: -1 none, 0 2D, 1 3D. Set on the game thread, read and cleared on
+	// the compositor thread (PumpEvents), so one request gets one answer even
+	// when it sent two calls (rendering mode + hardware state).
+	TAtomic<int32> PendingModeRequest{-1};
 	PFN_xrCaptureAtlasDXR xrCaptureAtlasFunc = nullptr;
 	// Cached for the compositor-thread event pump (resolved lazily in PumpEvents).
 	PFN_xrPollEvent xrPollEventFunc = nullptr;
@@ -472,6 +567,7 @@ private:
 
 	// Display info (written once at init)
 	FDisplayXRDisplayInfo DisplayInfo;
+	FDisplayXRDesktopPlacement DesktopPlacement;
 
 	// The rendering modes as last enumerated for the live session. Since
 	// ADR-065 a driver exposes two modes, 0 = 2D and 1 = 3D, and mode 1's
@@ -482,6 +578,9 @@ private:
 	// thread (PumpEvents) can both write it. Readers stay lock-free.
 	TArray<XrDisplayRenderingModeInfoDXR> RenderingModes;
 	mutable FCriticalSection RenderingModeLock;
+	// modeIndex of the mode whose layout is applied now (ApplyRenderingMode_Locked),
+	// INDEX_NONE before the first. Guarded by RenderingModeLock.
+	int32 AppliedModeIndex = INDEX_NONE;
 
 	// View config (updated on display mode change)
 	FDisplayXRViewConfig ViewConfigBuffer[2];

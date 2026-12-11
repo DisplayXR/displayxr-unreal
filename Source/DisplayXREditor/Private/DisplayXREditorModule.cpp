@@ -137,7 +137,7 @@ void FDisplayXREditorModule::OnPostPIEStarted(bool bIsSimulating)
 		// Slate arranges it (next tick at the earliest), so the preview start
 		// is deferred. Compositor creation must stay DISARMED until the proxy
 		// exists — NotifyPlaySessionStarting fires inside the ticker — so an
-		// early UpdateViewport cannot bind a compositor to the wrong window.
+		// early UpdateGameWindow cannot bind a compositor to the wrong window.
 		//
 		// A FRESH editor process starts ARMED (game mode depends on that
 		// initial state), so the very first PIE draw — which happens before
@@ -185,12 +185,12 @@ void FDisplayXREditorModule::OnPostPIEStarted(bool bIsSimulating)
 	// Remember WHICH widget: in "Selected Viewport" play mode PIE borrows the
 	// level editor's own viewport widget, which survives PIE — the flag must be
 	// flipped back at PIE end or the editor viewport keeps stereo-rendering
-	// head-tracked SBS after Stop (our IsStereoEnabled() is unconditional).
+	// head-tracked SBS after Stop (our IsStereoEnabled() is true whenever 3D runs).
 	StereoForcedViewport = ViewportWidget;
 	ViewportWidget->EnableStereoRendering(true);
 
 	// Mirror PlayLevel.cpp:3498: tell the stereo device to flip on. Our IsStereoEnabled()
-	// already returns true unconditionally, so this is belt-and-suspenders, but matches
+	// already returns true whenever 3D runs, so this is belt-and-suspenders, but matches
 	// how Epic's OpenXRHMD path is driven for VR Preview.
 	if (GEngine && GEngine->StereoRenderingDevice.IsValid())
 	{
@@ -298,7 +298,7 @@ void FDisplayXREditorModule::DisableForcedStereo()
 {
 	// The widget PIE borrowed survives PIE in "Selected Viewport" mode — the
 	// stereo flag must come off or the LEVEL EDITOR viewport keeps stereo-
-	// rendering head-tracked SBS after Stop (IsStereoEnabled is unconditional).
+	// rendering head-tracked SBS after Stop (IsStereoEnabled is true whenever 3D runs).
 	if (TSharedPtr<SViewport> VP = StereoForcedViewport.Pin())
 	{
 		VP->EnableStereoRendering(false);

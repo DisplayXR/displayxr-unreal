@@ -14,6 +14,10 @@
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "XRCopyTexture.h"
+#include "Misc/EngineVersionComparison.h"
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+#include "Slate/SlateViewportProvider.h"
+#endif
 
 #include "Windows/AllowWindowsPlatformTypes.h"
 #include <windows.h>
@@ -177,8 +181,13 @@ bool FDisplayXRPIEPreview::TryStart(TSharedRef<SViewport> ViewportWidget)
 		}
 	}
 
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
 	BackBufferReadyHandle = FSlateApplication::Get().GetRenderer()->OnBackBufferReadyToPresent()
 		.AddRaw(this, &FDisplayXRPIEPreview::OnBackBufferReady_RenderThread);
+#else
+	BackBufferReadyHandle = FSlateApplication::Get().GetRenderer()->OnBackBufferReadyToPresent()
+		.AddRaw(this, &FDisplayXRPIEPreview::OnBackBufferReadyProvider_RenderThread);
+#endif
 
 	// The woven texture appears once the compositor initializes (deferred to
 	// the first viewport draw). Poll on the game thread and hand the ref to
@@ -199,6 +208,7 @@ bool FDisplayXRPIEPreview::TryStart(TSharedRef<SViewport> ViewportWidget)
 				});
 			UE_LOG(LogDisplayXRPIEPreview, Log, TEXT("Woven texture published to the presenter (%ux%u)"),
 				Woven->GetSizeX(), Woven->GetSizeY());
+			bWovenPublished = true;
 			WovenPollTicker.Reset();
 			return false;
 		}));
@@ -222,6 +232,22 @@ bool FDisplayXRPIEPreview::TickUpdate(float /*DeltaTime*/)
 	if (!ProxyHWND)
 	{
 		return false;
+	}
+
+	// The session was lost mid-play: the device tore the compositor down and
+	// UE now renders 2D into the viewport. Stop blitting the last woven frame
+	// over it; the next play session starts the preview afresh.
+	if (bWovenPublished && !FDisplayXRCoreModule::HasCompositor_GameThread())
+	{
+		bWovenPublished = false;
+		FDisplayXRPIEPreview* Self = this;
+		ENQUEUE_RENDER_COMMAND(ClearDisplayXRWovenTexture)(
+			[Self](FRHICommandListImmediate&)
+			{
+				Self->WovenTexture_RT.SafeRelease();
+			});
+		UE_LOG(LogDisplayXRPIEPreview, Log,
+			TEXT("Compositor gone (session lost): the preview no longer covers the viewport"));
 	}
 
 	TSharedPtr<SViewport> Widget = ViewportWidgetWeak.Pin();
@@ -377,6 +403,7 @@ void FDisplayXRPIEPreview::Stop(bool bClearModeFlag)
 			});
 		FlushRenderingCommands();
 	}
+	bWovenPublished = false;
 	TargetWindowPtr = nullptr;
 
 	if (ProxyHWND)
@@ -405,6 +432,13 @@ void FDisplayXRPIEPreview::Stop(bool bClearModeFlag)
 		UE_LOG(LogDisplayXRPIEPreview, Log, TEXT("Texture-mode preview stopped; proxy destroyed"));
 	}
 }
+
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+void FDisplayXRPIEPreview::OnBackBufferReadyProvider_RenderThread(SWindow& Window, ISlateViewportProvider& ViewportProvider)
+{
+	OnBackBufferReady_RenderThread(Window, FTextureRHIRef(ViewportProvider.GetBackBufferResource()));
+}
+#endif
 
 void FDisplayXRPIEPreview::OnBackBufferReady_RenderThread(SWindow& Window, const FTextureRHIRef& BackBuffer)
 {

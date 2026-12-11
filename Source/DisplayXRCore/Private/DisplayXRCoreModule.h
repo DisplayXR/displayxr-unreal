@@ -69,6 +69,14 @@ public:
 	DISPLAYXRCORE_API static FTextureRHIRef GetWovenTextureRHI_GameThread();
 
 	/**
+	 * True while the active DisplayXR device has a compositor. The texture-mode
+	 * preview checks it every tick: after a session loss the device tears the
+	 * compositor down and UE renders 2D, so the preview must stop drawing the
+	 * last woven frame over the viewport. Game thread only.
+	 */
+	DISPLAYXRCORE_API static bool HasCompositor_GameThread();
+
+	/**
 	 * Process-lifetime woven surface for the texture-mode preview: created on
 	 * first use at the worst-case size (which never changes for a display) and
 	 * REUSED across play sessions — creating a shared committed resource +
