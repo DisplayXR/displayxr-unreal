@@ -251,6 +251,9 @@ private:
 	bool bWindowPlacementFillsPanel = false;
 	// SeedGameWindowPosition put -WinX/-WinY on the command line (the game did not).
 	static bool bSeededGameWindowPosition;
+	// After placement: a later switch into windowed fullscreen is checked once.
+	int32 FullscreenFitFrames = 0;
+	bool bFullscreenFitDone = false;
 	void PlaceGameWindowOnDisplay();
 
 	// --- 2D UI per eye tile (game path) — see Docs/DisplayXR/UICompositing.md ---
