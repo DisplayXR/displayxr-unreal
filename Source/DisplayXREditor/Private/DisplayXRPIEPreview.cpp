@@ -14,6 +14,10 @@
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "XRCopyTexture.h"
+#include "Misc/EngineVersionComparison.h"
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+#include "Slate/SlateViewportProvider.h"
+#endif
 
 #include "Windows/AllowWindowsPlatformTypes.h"
 #include <windows.h>
@@ -177,8 +181,13 @@ bool FDisplayXRPIEPreview::TryStart(TSharedRef<SViewport> ViewportWidget)
 		}
 	}
 
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
 	BackBufferReadyHandle = FSlateApplication::Get().GetRenderer()->OnBackBufferReadyToPresent()
 		.AddRaw(this, &FDisplayXRPIEPreview::OnBackBufferReady_RenderThread);
+#else
+	BackBufferReadyHandle = FSlateApplication::Get().GetRenderer()->OnBackBufferReadyToPresent()
+		.AddRaw(this, &FDisplayXRPIEPreview::OnBackBufferReadyProvider_RenderThread);
+#endif
 
 	// The woven texture appears once the compositor initializes (deferred to
 	// the first viewport draw). Poll on the game thread and hand the ref to
@@ -405,6 +414,13 @@ void FDisplayXRPIEPreview::Stop(bool bClearModeFlag)
 		UE_LOG(LogDisplayXRPIEPreview, Log, TEXT("Texture-mode preview stopped; proxy destroyed"));
 	}
 }
+
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+void FDisplayXRPIEPreview::OnBackBufferReadyProvider_RenderThread(SWindow& Window, ISlateViewportProvider& ViewportProvider)
+{
+	OnBackBufferReady_RenderThread(Window, FTextureRHIRef(ViewportProvider.GetBackBufferResource()));
+}
+#endif
 
 void FDisplayXRPIEPreview::OnBackBufferReady_RenderThread(SWindow& Window, const FTextureRHIRef& BackBuffer)
 {
