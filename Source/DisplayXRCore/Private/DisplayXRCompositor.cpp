@@ -4,6 +4,7 @@
 #include "DisplayXRCompositor.h"
 #include "DisplayXRPlatform.h"
 #include "HAL/IConsoleManager.h"
+#include "Misc/ScopeLock.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
@@ -180,6 +181,12 @@ public:
 	uint32 Run() override { Owner->CompositorLoop(); return 0; }
 	FDisplayXRCompositor* Owner;
 };
+
+bool FDisplayXRCompositor::WantsArrayCopyPath()
+{
+	return FPlatformMisc::GetEnvironmentVariable(TEXT("XRT_FORCE_MODE")).Equals(TEXT("ipc"), ESearchCase::IgnoreCase)
+		|| !FPlatformMisc::GetEnvironmentVariable(TEXT("DISPLAYXR_WORKSPACE_SESSION")).IsEmpty();
+}
 
 void FDisplayXRCompositor::ComputeTileDims(int32& OutTW, int32& OutTH) const
 {
@@ -384,6 +391,13 @@ void FDisplayXRCompositor::CompositorLoop()
 			continue;
 		}
 
+		// The layout the released frame was rendered with (FDisplayXRFrameLayout).
+		FDisplayXRFrameLayout FrameLayout;
+		{
+			FScopeLock Lock(&ReleasedLayoutLock);
+			FrameLayout = ReleasedLayout;
+		}
+
 		// Build projection layer.
 		//
 		// CRITICAL: the imageRect we declare here is what the DisplayXR runtime
@@ -445,19 +459,29 @@ void FDisplayXRCompositor::CompositorLoop()
 		Session->GetEyePositions(LE, RE, bT);
 
 		// Fixed-size stack array, no per-frame heap allocation (#78).
+		//
+		// Always two views, the PRIMARY_STEREO count (spec rule: submit the
+		// located count). A 2D frame points view 1 at view 0 (pose, fov and
+		// image): in 2D the runtime uses view 0 alone, and a 2D frame still in
+		// flight when the runtime has switched to 3D shows flat instead of
+		// failing xrEndFrame validation, which accepts one view only while a
+		// one-view mode is active.
+		const int32 ContentViews = FrameLayout.IsValid()
+			? FMath::Clamp(FrameLayout.NumViews, 1, DisplayXRMaxSubmittedViews) : NV;
 		XrCompositionLayerProjectionView PV[DisplayXRMaxSubmittedViews] = {};
-		for (int32 i = 0; i < NV; i++) {
+		for (int32 i = 0; i < DisplayXRMaxSubmittedViews; i++) {
+			const int32 Src = (i < ContentViews) ? i : 0;
 			PV[i] = {}; PV[i].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
 			// Submit the runtime's located pose + off-axis (Kooima) fov from
 			// xrLocateViews (matches cube_handle_d3d12_win). A hardcoded fov is
 			// off-center / wrong-aspect. Fall back only if locate data is missing.
 			FVector P; FQuat Q; XrFovf F;
-			if (Session->GetViewData(i, P, Q, F)) {
+			if (Session->GetViewData(Src, P, Q, F)) {
 				PV[i].pose.position = {(float)P.X, (float)P.Y, (float)P.Z};
 				PV[i].pose.orientation = {(float)Q.X, (float)Q.Y, (float)Q.Z, (float)Q.W};
 				PV[i].fov = F;
 			} else {
-				FVector E = (i == 0) ? LE : RE;
+				FVector E = (Src == 0) ? LE : RE;
 				PV[i].pose.position = {(float)E.X, (float)E.Y, (float)E.Z};
 				PV[i].pose.orientation = {0,0,0,1};
 				PV[i].fov = {-0.5f, 0.5f, 0.3f, -0.3f};
@@ -470,9 +494,11 @@ void FDisplayXRCompositor::CompositorLoop()
 				// tile can be larger. Clamp to the slice actually created (same
 				// clamp as the copy in ReleaseImage_RenderThread) so the rect stays
 				// inside the image (#74).
-				const int32 SliceTW = FMath::Max(1, FMath::Min<int32>(TW, (int32)SliceW));
-				const int32 SliceTH = FMath::Max(1, FMath::Min<int32>(TH, (int32)SliceH));
-				if ((SliceTW != TW || SliceTH != TH) && i == 0)
+				const int32 RectW = FrameLayout.IsValid() ? FrameLayout.Rects[Src].Width() : TW;
+				const int32 RectH = FrameLayout.IsValid() ? FrameLayout.Rects[Src].Height() : TH;
+				const int32 SliceTW = FMath::Max(1, FMath::Min<int32>(RectW, (int32)SliceW));
+				const int32 SliceTH = FMath::Max(1, FMath::Min<int32>(RectH, (int32)SliceH));
+				if ((SliceTW != RectW || SliceTH != RectH) && i == 0)
 				{
 					static bool bLoggedSliceClamp = false;
 					if (!bLoggedSliceClamp)
@@ -480,21 +506,26 @@ void FDisplayXRCompositor::CompositorLoop()
 						bLoggedSliceClamp = true;
 						UE_LOG(LogDisplayXRCompositor, Warning,
 							TEXT("Compositor Thread: tile %dx%d exceeds the IPC array slice %ux%u (view config changed after swapchain creation); clamping copy + imageRect to the slice"),
-							TW, TH, SliceW, SliceH);
+							RectW, RectH, SliceW, SliceH);
 					}
 				}
-				PV[i].subImage.imageArrayIndex = (uint32_t)i;
+				PV[i].subImage.imageArrayIndex = (uint32_t)Src;
 				PV[i].subImage.imageRect.offset = {0, 0};
 				PV[i].subImage.imageRect.extent = {SliceTW, SliceTH};
+			} else if (FrameLayout.IsValid()) {
+				// Where UE drew this view in this frame (same rect in the image).
+				const FIntRect& R = FrameLayout.Rects[Src];
+				PV[i].subImage.imageRect.offset = {R.Min.X, R.Min.Y};
+				PV[i].subImage.imageRect.extent = {R.Width(), R.Height()};
 			} else {
-				PV[i].subImage.imageRect.offset = {(i % Cols) * TW, (i / Cols) * TH};
+				PV[i].subImage.imageRect.offset = {(Src % Cols) * TW, (Src / Cols) * TH};
 				PV[i].subImage.imageRect.extent = {TW, TH};
 			}
 		}
 
 		XrCompositionLayerProjection PL = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
 		PL.space = Session->GetXrSpace();
-		PL.viewCount = (uint32_t)NV;
+		PL.viewCount = (uint32_t)DisplayXRMaxSubmittedViews;
 		PL.views = PV;
 
 		// Texture-mode preview (#38): bind this layer to zone 1 — the same
@@ -601,10 +632,8 @@ bool FDisplayXRCompositor::Initialize(void* InParentHWND, void* InD3DDevice, voi
 	// IPC vs in-process: over IPC the single-tiled shared texture is non-coherent
 	// cross-process from UE's process, so we take the arraySize=2 copy path.
 	{
-		const FString ForceMode = FPlatformMisc::GetEnvironmentVariable(TEXT("XRT_FORCE_MODE"));
-		const FString Workspace = FPlatformMisc::GetEnvironmentVariable(TEXT("DISPLAYXR_WORKSPACE_SESSION"));
-		bWorkspaceSession = !Workspace.IsEmpty();
-		bUseCopyPath = ForceMode.Equals(TEXT("ipc"), ESearchCase::IgnoreCase) || bWorkspaceSession;
+		bWorkspaceSession = !FPlatformMisc::GetEnvironmentVariable(TEXT("DISPLAYXR_WORKSPACE_SESSION")).IsEmpty();
+		bUseCopyPath = WantsArrayCopyPath();
 		UE_LOG(LogDisplayXRCompositor, Log, TEXT("Compositor: swapchain path = %s"),
 			bUseCopyPath ? TEXT("IPC array copy (arraySize=2 slice/eye)") : TEXT("in-process single-tiled zero-copy"));
 	}
@@ -865,7 +894,7 @@ void FDisplayXRCompositor::SignalReleaseFence_RenderThread(FRHICommandListImmedi
 		// No fence (DXR_UE_RELEASE_FENCE=0, see CreateReleaseFence): nothing to
 		// signal or publish. Still kick the frame's work to the GPU, as the
 		// fence path does.
-		RHICmdList.SubmitCommandsHint();
+		RHICmdList.ImmediateFlush(EImmediateFlushType::DispatchToRHIThread);
 		return;
 	}
 
@@ -893,7 +922,7 @@ void FDisplayXRCompositor::SignalReleaseFence_RenderThread(FRHICommandListImmedi
 			GetID3D12DynamicRHI()->RHISignalManualFence(ExecutingCmdList, Fence, Value);
 			Fence->Release();
 		});
-	RHICmdList.SubmitCommandsHint();
+	RHICmdList.ImmediateFlush(EImmediateFlushType::DispatchToRHIThread);
 
 	// No RuntimeQueue->Wait here, on purpose. A plug-in-side wait feeds the
 	// in-process compositor's CPU idle-wait in xrEndFrame (layer_commit), so
@@ -1103,7 +1132,8 @@ int32 FDisplayXRCompositor::AcquireImage_GameThread()
 #endif
 }
 
-void FDisplayXRCompositor::ReleaseImage_RenderThread(FRHICommandListImmediate& RHICmdList, FRHITexture* SwapchainTexture)
+void FDisplayXRCompositor::ReleaseImage_RenderThread(FRHICommandListImmediate& RHICmdList, FRHITexture* SwapchainTexture,
+	const FDisplayXRFrameLayout& Layout)
 {
 #if PLATFORM_WINDOWS
 	static int32 CallCount = 0;
@@ -1160,11 +1190,24 @@ void FDisplayXRCompositor::ReleaseImage_RenderThread(FRHICommandListImmediate& R
 			// bounds (#74). The source origin still steps by the full TW/TH.
 			const int32 CopyW = FMath::Max(1, FMath::Min<int32>(TW, (int32)SliceW));
 			const int32 CopyH = FMath::Max(1, FMath::Min<int32>(TH, (int32)SliceH));
-			for (int32 i = 0; i < NV; i++)
+			// The frame's own layout when the render thread recorded one (a mode
+			// change can land while it is in flight); else the live config.
+			const int32 NumCopies = Layout.IsValid() ? FMath::Min(Layout.NumViews, DisplayXRMaxSubmittedViews) : NV;
+			for (int32 i = 0; i < NumCopies; i++)
 			{
 				FRHICopyTextureInfo CopyInfo;
-				CopyInfo.Size = FIntVector(CopyW, CopyH, 1);
-				CopyInfo.SourcePosition = FIntVector((i % Cols) * TW, (i / Cols) * TH, 0);
+				if (Layout.IsValid())
+				{
+					const FIntRect& R = Layout.Rects[i];
+					CopyInfo.Size = FIntVector(FMath::Max(1, FMath::Min<int32>(R.Width(), (int32)SliceW)),
+						FMath::Max(1, FMath::Min<int32>(R.Height(), (int32)SliceH)), 1);
+					CopyInfo.SourcePosition = FIntVector(R.Min.X, R.Min.Y, 0);
+				}
+				else
+				{
+					CopyInfo.Size = FIntVector(CopyW, CopyH, 1);
+					CopyInfo.SourcePosition = FIntVector((i % Cols) * TW, (i / Cols) * TH, 0);
+				}
 				CopyInfo.DestPosition = FIntVector(0, 0, 0);
 				CopyInfo.DestSliceIndex = (uint32)i;
 				CopyInfo.NumSlices = 1;
@@ -1197,6 +1240,10 @@ void FDisplayXRCompositor::ReleaseImage_RenderThread(FRHICommandListImmediate& R
 		GLog->Flush();
 	}
 
+	{
+		FScopeLock Lock(&ReleasedLayoutLock);
+		ReleasedLayout = Layout;
+	}
 	if (EndFrameReadyEvent) EndFrameReadyEvent->Trigger();
 #endif
 }

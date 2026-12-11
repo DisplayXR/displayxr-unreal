@@ -128,7 +128,7 @@ void FDisplayXREditorModule::OnPostPIEStarted(bool bIsSimulating)
 		// Slate arranges it (next tick at the earliest), so the preview start
 		// is deferred. Compositor creation must stay DISARMED until the proxy
 		// exists — NotifyPlaySessionStarting fires inside the ticker — so an
-		// early UpdateViewport cannot bind a compositor to the wrong window.
+		// early UpdateGameWindow cannot bind a compositor to the wrong window.
 		//
 		// A FRESH editor process starts ARMED (game mode depends on that
 		// initial state), so the very first PIE draw — which happens before
