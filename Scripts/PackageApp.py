@@ -1,7 +1,7 @@
 # Packages a project into an application.
 # Usage: PackageApp.py SampleProject.uproject OutputDirectory 5.2 Shipping Win64
 
-import sys, json, winreg, os, re, glob, shutil
+import sys, json, winreg, os, shutil
 
 ProjectPath = os.path.abspath(sys.argv[1])
 OutPath = os.path.abspath(sys.argv[2])
@@ -67,128 +67,50 @@ ReturnCode = os.system('"' + Command + '"')
 
 
 # ---------------------------------------------------------------------------
-# DisplayXR app-manifest emission (issue #5)
+# DisplayXR app manifest (issue #5)
 #
-# After UAT cooks/stages, read the resolved manifest the editor wrote to
-# <Project>/Saved/Config/DisplayXRManifest.json and emit:
-#   1. <staged_exe>.displayxr.json   (sidecar mode, always)
-#   2. %LOCALAPPDATA%\DisplayXR\apps\<sanitized>.displayxr.json  (registered
-#      mode, only when register_with_displayxr is true)
+# The game build itself writes <Project>/Binaries/Win64/<Exe>.displayxr.json
+# (sidecar mode) from the DisplayXR Manifest settings in Config/DefaultEditor.ini
+# (DisplayXRCore.Build.cs), and UAT stages it next to the real exe. Here we only
+# add the optional registered-mode copy in %LOCALAPPDATA%\DisplayXR\apps\ when
+# bRegisterWithDisplayXR is on, because only now is the final exe path known.
 # ---------------------------------------------------------------------------
 
-def find_staged_exe(staged_root, project_name):
-    """UE 5.4+ stages to <OutPath>/Windows/; older builds to /WindowsNoEditor/."""
-    candidates = []
-    for sub in ("Windows", "WindowsNoEditor"):
-        d = os.path.join(staged_root, sub)
-        if os.path.isdir(d):
-            exact = os.path.join(d, project_name + ".exe")
-            if os.path.isfile(exact):
-                return exact
-            candidates.extend(glob.glob(os.path.join(d, "*.exe")))
-    if candidates:
-        # Prefer the largest exe (skip small launchers/CrashReportClient).
-        candidates.sort(key=lambda p: os.path.getsize(p), reverse=True)
-        return candidates[0]
-    return None
-
-
-def build_final_manifest(resolved, exe_path, target_dir, icon_basename, icon_3d_basename):
-    """Build the final launcher-discoverable manifest dict.
-
-    - Omits optional fields at default (Unity parity).
-    - Copies icon source PNGs into target_dir under the requested basenames.
-    """
-    out = {
-        "schema_version": int(resolved.get("schema_version", 1)),
-        "name": resolved["name"],
-        "type": resolved.get("type", "3d"),
-    }
-    if exe_path:
-        out["exe_path"] = exe_path
-
-    cat = resolved.get("category", "app")
-    if cat and cat != "app":
-        out["category"] = cat
-
-    dm = resolved.get("display_mode", "auto")
-    if dm and dm != "auto":
-        out["display_mode"] = dm
-
-    desc = resolved.get("description", "") or ""
-    if len(desc) > 256:
-        desc = desc[:256]
-    if desc:
-        out["description"] = desc
-
-    icon_src = resolved.get("icon_source")
-    if icon_src and os.path.isfile(icon_src):
-        dst = os.path.join(target_dir, icon_basename)
-        shutil.copy2(icon_src, dst)
-        out["icon"] = icon_basename
-
-    icon_3d_src = resolved.get("icon_3d_source")
-    if icon_3d_src and os.path.isfile(icon_3d_src):
-        dst = os.path.join(target_dir, icon_3d_basename)
-        shutil.copy2(icon_3d_src, dst)
-        out["icon_3d"] = icon_3d_basename
-
-    layout = resolved.get("icon_3d_layout", "sbs-lr")
-    if "icon_3d" in out and layout and layout != "sbs-lr":
-        out["icon_3d_layout"] = layout
-
-    return out
+def register_with_displayxr_enabled(project_path):
+    """bRegisterWithDisplayXR from the project's DefaultEditor.ini (default off)."""
+    ini = os.path.join(os.path.dirname(project_path), "Config", "DefaultEditor.ini")
+    if not os.path.isfile(ini):
+        return False
+    section = None
+    enabled = False
+    with open(ini, "r", encoding="utf-8-sig", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1]
+            elif section == "/Script/DisplayXREditor.DisplayXRManifestSettings" and "=" in line:
+                key, value = line.split("=", 1)
+                if key.strip() == "bRegisterWithDisplayXR":
+                    enabled = value.strip().strip('"').lower() == "true"
+    return enabled
 
 
 if ReturnCode == 0:
-    manifest_path = os.path.join(os.path.dirname(ProjectPath), "Saved", "Config", "DisplayXRManifest.json")
-    if not os.path.isfile(manifest_path):
-        print("No DisplayXRManifest.json found at " + manifest_path + " - skipping manifest emit")
-    else:
-        # utf-8-sig: the editor writes UTF-8; tolerate a BOM too.
-        with open(manifest_path, "r", encoding="utf-8-sig") as mf:
-            resolved = json.load(mf)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import RegisterApp
 
-        project_name = os.path.splitext(os.path.basename(ProjectPath))[0]
-        staged_exe = find_staged_exe(OutPath, project_name)
-        if not staged_exe:
-            print("WARN: could not locate staged .exe under " + OutPath + " - skipping manifest emit")
-        else:
-            staged_dir = os.path.dirname(staged_exe)
-
-            # 1. Sidecar manifest (always)
-            sidecar = build_final_manifest(
-                resolved,
-                exe_path=None,
-                target_dir=staged_dir,
-                icon_basename="icon.png",
-                icon_3d_basename="icon_3d.png",
-            )
-            sidecar_path = staged_exe + ".displayxr.json"
-            with open(sidecar_path, "w", encoding="utf-8") as sf:
-                json.dump(sidecar, sf, indent=2)
-            print("Wrote sidecar manifest: " + sidecar_path)
-
-            # 2. Registered manifest (optional)
-            if resolved.get("register_with_displayxr"):
-                local_appdata = os.environ.get("LOCALAPPDATA")
-                if not local_appdata:
-                    print("WARN: LOCALAPPDATA not set - skipping registered manifest")
-                else:
-                    apps_dir = os.path.join(local_appdata, "DisplayXR", "apps")
-                    os.makedirs(apps_dir, exist_ok=True)
-                    sanitized = re.sub(r"[^A-Za-z0-9._-]", "_", resolved["name"])
-                    registered = build_final_manifest(
-                        resolved,
-                        exe_path=staged_exe,
-                        target_dir=apps_dir,
-                        icon_basename=sanitized + ".png",
-                        icon_3d_basename=sanitized + "_sbs.png",
-                    )
-                    reg_path = os.path.join(apps_dir, sanitized + ".displayxr.json")
-                    with open(reg_path, "w", encoding="utf-8") as rf:
-                        json.dump(registered, rf, indent=2)
-                    print("Wrote registered manifest: " + reg_path)
+    sidecars = RegisterApp.find_sidecars(OutPath)
+    if not sidecars:
+        print("WARN: no <exe>.displayxr.json in " + OutPath + " - the build wrote no DisplayXR app manifest "
+              "(see the DisplayXR lines in the UnrealBuildTool log)")
+    for sidecar in sidecars:
+        print("DisplayXR app manifest: " + sidecar)
+    if sidecars and register_with_displayxr_enabled(ProjectPath):
+        for sidecar in sidecars:
+            try:
+                RegisterApp.register(sidecar)
+            except (RuntimeError, OSError, ValueError) as e:
+                print("WARN: registering with DisplayXR failed: " + str(e))
 
 if ReturnCode == 0 and os.path.isdir(OutPath):
     directories = [f.path for f in os.scandir(OutPath) if f.is_dir()]

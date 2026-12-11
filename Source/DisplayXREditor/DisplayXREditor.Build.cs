@@ -31,6 +31,8 @@ public class DisplayXREditor : ModuleRules
 			"Json",
 			"JsonUtilities",
 			"DeveloperSettings",
+			// Check out / mark for add the exported manifest icons (Config/DisplayXR/)
+			"SourceControl",
 			"Projects",
 			"ImageCore",
 			"ImageWrapper",
