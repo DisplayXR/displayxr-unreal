@@ -33,10 +33,20 @@ Two counts live in `FDisplayXRViewConfig` and they are not the same thing:
 **The plugin submits exactly 2 views.** That is the contract of
 `XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO`, the type it begins its session and
 locates views with: the runtime reports 2 views under it and `xrEndFrame`
-returns `XR_ERROR_VALIDATION_FAILURE` for a projection layer with more. (In a
-1-tile 2D mode the plugin submits a single view — the runtime allows that
-because the plugin enables `XR_DXR_display_info` and the active mode is itself
-1-view.)
+returns `XR_ERROR_VALIDATION_FAILURE` for a projection layer with more. In a
+1-tile 2D mode only view 0 carries content, and view 1 repeats it (pose, fov and
+image rect); the runtime uses view 0 alone there. It used to submit a single
+view, which the runtime accepts only while a 1-view mode is active.
+
+**Each frame is submitted with the layout it was rendered in.** The compositor
+thread pumps the runtime's events, so a 2D/3D switch can land while a frame
+drawn in the old layout is still in flight. The render thread records each
+frame's layout (`FDisplayXRFrameLayout`: views with content and their rects,
+from the frame's own view family and the mode it was set up in) and hands it
+over with the released image; `xrEndFrame` and the IPC copy use it instead of
+the live view config. Before, such a frame went out with the new mode's rects:
+3D to 2D showed the side-by-side atlas as one flat image for a frame. Now the
+last 3D frame shows its left view in 2D, and the last 2D frame shows flat in 3D.
 
 **A rendering mode with more than two tiles is not an error, and costs no
 capability today.** The plugin's content has only ever been two views

@@ -642,7 +642,7 @@ int32 FDisplayXRDevice::GetDesiredNumberOfViews(bool bStereoRequested) const
 	//
 	// UE also requires at least 2 views when stereo is enabled, so the 2D
 	// (1-tile) mode keeps rendering 2 UE views; the compositor still submits a
-	// single view there (GetSubmittedViewCount), exactly as before this change.
+	// single view's content there (GetSubmittedViewCount; view 1 repeats it).
 	return DisplayXRMaxSubmittedViews;
 }
 
@@ -1209,6 +1209,7 @@ void FDisplayXRDevice::RenderTexture_RenderThread(FRDGBuilder& GraphBuilder, FRD
 	}
 
 	FRDGTextureRef DstRDG = RegisterExternalTexture(GraphBuilder, PendingUI_RT.Swapchain.GetReference(), TEXT("DisplayXRSwapchainDst"));
+	const FDisplayXRFrameLayout Layout = PendingUI_RT.Layout;
 
 	// The target is window-sized here (CalculateRenderTargetSize), so Slate
 	// painted the UI 1:1 and the whole texture is the UI layer.
@@ -1230,9 +1231,9 @@ void FDisplayXRDevice::RenderTexture_RenderThread(FRDGBuilder& GraphBuilder, FRD
 	GraphBuilder.AddPass(
 		RDG_EVENT_NAME("DisplayXR_ReleaseSwapchain"),
 		ERDGPassFlags::NeverCull,
-		[Comp, DstRHI](FRHICommandListImmediate& RHICmdList)
+		[Comp, DstRHI, Layout](FRHICommandListImmediate& RHICmdList)
 		{
-			Comp->ReleaseImage_RenderThread(RHICmdList, DstRHI);
+			Comp->ReleaseImage_RenderThread(RHICmdList, DstRHI, Layout);
 		});
 	PendingUI_RT.Reset();
 }
@@ -1286,6 +1287,31 @@ static bool CopyAtlasToSwapchain(FDisplayXRCompositor* Comp, FRDGBuilder& GraphB
 	return true;
 }
 
+// The layout a frame was drawn with, for xrEndFrame: how many of its views
+// carry content (the frame's mode: 1 in 2D) and where each one is. Rects
+// are the view rects UE rendered (clipped as the copy clips them). Invalid
+// when the frame's mode is not known yet; the compositor then uses the live
+// config, as before.
+static FDisplayXRFrameLayout MakeFrameLayout(bool bHaveConfig, const FDisplayXRViewConfig& VC, const TArray<FIntRect>& Rects)
+{
+	FDisplayXRFrameLayout L;
+	if (!bHaveConfig)
+	{
+		return L;
+	}
+	const int32 N = FMath::Min3(VC.GetSubmittedViewCount(), Rects.Num(), DisplayXRMaxSubmittedViews);
+	for (int32 i = 0; i < N; ++i)
+	{
+		if (Rects[i].IsEmpty())
+		{
+			break;
+		}
+		L.Rects[i] = Rects[i];
+		L.NumViews = i + 1;
+	}
+	return L;
+}
+
 void FDisplayXRDevice::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FSceneViewFamily& InViewFamily)
 {
 	if (!Compositor.IsValid() || !Compositor->IsReady()) return;
@@ -1328,7 +1354,7 @@ void FDisplayXRDevice::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuild
 	// of the transition + xrReleaseSwapchainImage recorded here.
 	if (PendingUI_RT.IsValid())
 	{
-		Comp->ReleaseImage_RenderThread(GraphBuilder.RHICmdList, PendingUI_RT.Swapchain.GetReference());
+		Comp->ReleaseImage_RenderThread(GraphBuilder.RHICmdList, PendingUI_RT.Swapchain.GetReference(), PendingUI_RT.Layout);
 		PendingUI_RT.Reset();
 	}
 
@@ -1361,6 +1387,7 @@ void FDisplayXRDevice::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuild
 		}
 		AddClearRenderTargetPass(GraphBuilder, SrcRDG, FLinearColor::Transparent);
 
+		PendingUI_RT.Layout = MakeFrameLayout(RenderThreadFrameConfig->bSet, RenderThreadFrameConfig->VC, TileRects);
 		PendingUI_RT.Swapchain = DstRef;
 		PendingUI_RT.TileRects = MoveTemp(TileRects);
 		return;
@@ -1392,24 +1419,43 @@ void FDisplayXRDevice::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuild
 		}
 
 		FRHITexture* DstRHI = DstRef.GetReference();
+		const FDisplayXRFrameLayout Layout = MakeFrameLayout(RenderThreadFrameConfig->bSet, RenderThreadFrameConfig->VC, TileRects);
 		GraphBuilder.AddPass(
 			RDG_EVENT_NAME("DisplayXR_ReleaseSwapchain"),
 			ERDGPassFlags::NeverCull,
-			[Comp, DstRHI](FRHICommandListImmediate& RHICmdList)
+			[Comp, DstRHI, Layout](FRHICommandListImmediate& RHICmdList)
 			{
-				Comp->ReleaseImage_RenderThread(RHICmdList, DstRHI);
+				Comp->ReleaseImage_RenderThread(RHICmdList, DstRHI, Layout);
 			});
 		return;
 	}
+
+	// Zero-copy and IPC paths: UE drew the views where AdjustViewRect put
+	// them, in SrcTextureRHI.
+	TArray<FIntRect> ViewRects;
+	for (const FSceneView* View : InViewFamily.Views)
+	{
+		if (!View || ViewRects.Num() >= DisplayXRMaxSubmittedViews)
+		{
+			break;
+		}
+		FIntRect R = View->UnscaledViewRect;
+		if (SrcTextureRHI)
+		{
+			R.Clip(FIntRect(0, 0, SrcTextureRHI->GetSizeX(), SrcTextureRHI->GetSizeY()));
+		}
+		ViewRects.Add(R);
+	}
+	const FDisplayXRFrameLayout Layout = MakeFrameLayout(RenderThreadFrameConfig->bSet, RenderThreadFrameConfig->VC, ViewRects);
 
 	// Atlas capture is now runtime-owned (xrCaptureAtlasDXR, driven from
 	// FDisplayXRAtlasCapture::RequestCapture); no app-side RHI readback here.
 	GraphBuilder.AddPass(
 		RDG_EVENT_NAME("DisplayXR_ReleaseSwapchain"),
 		ERDGPassFlags::NeverCull,
-		[Comp, SrcTextureRHI](FRHICommandListImmediate& RHICmdList)
+		[Comp, SrcTextureRHI, Layout](FRHICommandListImmediate& RHICmdList)
 		{
-			Comp->ReleaseImage_RenderThread(RHICmdList, SrcTextureRHI);
+			Comp->ReleaseImage_RenderThread(RHICmdList, SrcTextureRHI, Layout);
 		});
 }
 
@@ -1420,6 +1466,17 @@ void FDisplayXRDevice::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuild
 void FDisplayXRDevice::SetupViewFamily(FSceneViewFamily& InViewFamily)
 {
 	if (!Session)
+	{
+		return;
+	}
+
+	// Scene captures (SceneCaptureUpdateDeferredCapturesInternal, inside the
+	// main family's BeginRenderingViewFamily) call this again with their own
+	// family, whose views already exist. The frame's view config belongs to
+	// the main family, which has no views yet here: re-reading it for a
+	// capture could hand the main family's xrEndFrame another frame's mode.
+	if (InViewFamily.Views.Num() > 0 && InViewFamily.Views[0]
+		&& (InViewFamily.Views[0]->bIsSceneCapture || InViewFamily.Views[0]->bIsReflectionCapture || InViewFamily.Views[0]->bIsPlanarReflection))
 	{
 		return;
 	}
@@ -1440,6 +1497,14 @@ void FDisplayXRDevice::SetupViewFamily(FSceneViewFamily& InViewFamily)
 	}
 
 	CachedViewConfig = Session->GetViewConfig();
+	// The render thread records each frame's layout for xrEndFrame from the
+	// mode the frame was drawn in, not the live one (FDisplayXRFrameLayout).
+	ENQUEUE_RENDER_COMMAND(DisplayXRFrameViewConfig)(
+		[Box = RenderThreadFrameConfig, VC = CachedViewConfig](FRHICommandListImmediate&)
+		{
+			Box->VC = VC;
+			Box->bSet = true;
+		});
 	ComputeViews();
 }
 

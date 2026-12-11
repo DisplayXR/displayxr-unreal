@@ -223,6 +223,18 @@ private:
 	FPerViewData CachedCenter;
 	bool bInstancedStereoCompiledIn = false;
 	FDisplayXRViewConfig CachedViewConfig;
+	// CachedViewConfig as of the frame the render thread is on: SetupViewFamily
+	// enqueues it ahead of the frame's rendering, so PostRenderViewFamily knows
+	// the mode the frame was drawn in even after the runtime switched modes.
+	// Written and read on the render thread only. Shared so the render command
+	// holds it, not the device.
+	struct FRenderThreadFrameConfig
+	{
+		FDisplayXRViewConfig VC;
+		bool bSet = false;
+	};
+	TSharedRef<FRenderThreadFrameConfig, ESPMode::ThreadSafe> RenderThreadFrameConfig =
+		MakeShared<FRenderThreadFrameConfig, ESPMode::ThreadSafe>();
 
 	// One-shot reallocation trigger: fires true once when compositor becomes ready
 	// so UE re-runs AllocateRenderTargetTextures with the new (swapchain) size.
@@ -278,8 +290,9 @@ private:
 	{
 		FTextureRHIRef Swapchain;
 		TArray<FIntRect> TileRects;
+		FDisplayXRFrameLayout Layout;   // handed to the release, for xrEndFrame
 		bool IsValid() const { return Swapchain.IsValid(); }
-		void Reset() { Swapchain = nullptr; TileRects.Reset(); }
+		void Reset() { Swapchain = nullptr; TileRects.Reset(); Layout = FDisplayXRFrameLayout(); }
 	};
 	mutable FPendingUIComposite PendingUI_RT;
 };
