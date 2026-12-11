@@ -21,8 +21,8 @@ Unreal Engine integration with the DisplayXR OpenXR runtime for eye-tracked 3D l
 - [ADRs](./adr/) — Decision records for load-bearing choices (direct runtime loading, zero-copy atlas, UE-native projection)
 
 ### Editor preview
-- [Editor Preview](./EditorPreview.md) — Current `SceneCapture2D`-based preview strategy, Unity vs Unreal differences
-- [Editor Preview: Native XR Path](./EditorPreviewNative.md) — In-flight plan to replace the current preview with a native `FDisplayXRDevice` → PIE hookup (see also the [agent prompt](./EditorPreviewNative-AgentPrompt.md))
+- [Editor Preview](./EditorPreview.md) — Woven 3D inside the PIE viewport tab (Windows): how it works, Unity vs Unreal differences
+- [Editor Preview: Native XR Path](./EditorPreviewNative.md) — The investigation that replaced the old `SceneCapture2D` preview with the in-tab one (historical; see also the [agent prompt](./EditorPreviewNative-AgentPrompt.md))
 
 ### Historical / planning
 - [Compositor Integration](./CompositorIntegration.md) — Prior "separate device + IPC" compositor design (superseded by the single-device path; kept for context)

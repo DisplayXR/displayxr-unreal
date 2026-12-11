@@ -56,29 +56,28 @@ The Unity sibling has a more mature docs tree. Bring Unreal up to parity so user
 - ✅ Single-page architecture doc → [`Architecture.md`](./Architecture.md)
 - ✅ First 3 ADRs (Unreal-specific: direct runtime loading, zero-copy atlas, UE-native off-axis projection) → [`adr/`](./adr/)
 - ✅ App-manifest pipeline: every Win64 game build stages `<exe>.displayxr.json` next to the real exe (`DisplayXRCore.Build.cs`, from `Config/DefaultEditor.ini` + `Config/DisplayXR/*.png`); `%LOCALAPPDATA%\DisplayXR\apps\<Exe>.displayxr.json` registered manifest (what makes the Shell list a package) via `Scripts/RegisterApp.py`, or `PackageApp.py` when `bRegisterWithDisplayXR` is on → [issue #5](https://github.com/DisplayXR/displayxr-unreal/issues/5). Win64 only; Mac parity is open below.
+- ✅ [`CHANGELOG.md`](../../CHANGELOG.md) in Keep-a-Changelog format.
+- ✅ Companion test project → [`DisplayXR/displayxr-unreal-test`](https://github.com/DisplayXR/displayxr-unreal-test): fetches a pinned plugin release; one map with camera-rig and display-rig Blueprints.
 
 ### Still open
 
-- **`CHANGELOG.md`** — Keep-a-Changelog format. Seed with `## [0.1.0]` summarizing the initial DisplayXR release.
 - **Additional ADRs mapped from Unity's set** — Unity has 6 ADRs covering decisions that are likely to have Unreal-side analogues or counter-decisions. Write a matching Unreal ADR (or a "does not apply because X" stub) for each:
   - Unity ADR-001 *deferred-destruction* — Unity-specific teardown ordering; check if UE's module shutdown path has the same trap.
-  - Unity ADR-002 *dual-session* — Unity runs two OpenXR sessions (game + preview). We also do this via `FDisplayXRPreviewSession`; capture the Unreal-side tradeoffs.
-  - Unity ADR-003 *native-preview-window* — Relevant to current `FDisplayXRPreviewSession`; describe the Unreal window-creation path.
+  - Unity ADR-002 *dual-session* and ADR-003 *native-preview-window* — superseded on the Unity side, and the Unreal counterpart (`FDisplayXRPreviewSession`) was deleted in M4 above. A short "does not apply" stub that points at [`EditorPreview.md`](./EditorPreview.md) is enough.
   - Unity ADR-004 *camera-vs-display-mode* — We ship both `UDisplayXRCamera` and `UDisplayXRDisplay`; record the selection criteria.
   - Unity ADR-005 *multipass-forced* — answered in [`InstancedStereo.md`](./InstancedStereo.md): UE decides the mode at cook time (`vr.InstancedStereo`), the device cannot force one; multipass and desktop ISR both work with the 2x1 atlas, and the plugin works around the UE 5.7 sky-light capture crash under ISR. (Unity's ADR-005 is itself superseded by its ADR-007 render-path-by-view-count.)
   - Unity ADR-006 *window-relative-kooima* — Relevant for display-centric math; record how the Unreal port handles window-rect vs monitor-rect.
 - **`Docs/DisplayXR/architecture/` subfolder** (optional depth docs) — Unity has `hook-chain.md`, `kooima-pipeline.md`, `preview-session.md`. Our current [`Architecture.md`](./Architecture.md) is one page; split if it grows past that. Kooima pipeline detail already lives in [`EyeTracking.md`](./EyeTracking.md); preview-session detail is split across [`EditorPreview.md`](./EditorPreview.md) and [`EditorPreviewNative.md`](./EditorPreviewNative.md).
 - **`Docs/DisplayXR/roadmap/`** — Unity has planning docs (`full-gfx-backends-refactor-plan.md`, `phase1-mac-finish.md`, etc.). Carry over the ones relevant to shared native code; add UE-specific roadmap items.
-- **Top-level README polish** — current [`README.md`](../../README.md) has a TOC and the "New here?" callout. Unity's README is richer (per-section screenshots, deployment, troubleshooting). Bring the density up once we have a companion test project to link from.
-- **Companion test project** — create `DisplayXR/displayxr-unreal-test` mirroring `DisplayXR/displayxr-unity-test`: a minimal UE project with this plugin preconfigured, two demo maps (camera-centric, display-centric), ready to open and hit Play.
+- **Top-level README polish** — current [`README.md`](../../README.md) has a TOC and the "New here?" callout. Unity's README is richer (per-section screenshots, deployment, troubleshooting). Bring the density up; the companion test project now exists to link from.
 
 ---
 
 ## 3. CI & release
 
-- **Real UE build in CI** — current `lint.yml` only does vendor-name + JSON/YAML checks. Full compile needs either a self-hosted runner with UE preinstalled or Epic's container registry (requires Epic account linkage). Matrix target: UE 5.7 (the version the plugin declares).
-- **Release workflow** — package `DisplayXR.uplugin` per UE version, upload to GitHub Releases. Replaces any prior internal upload flow.
-- **Tagged versioning** — `VersionName` in `DisplayXR.uplugin` should be kept in sync with git tags (e.g. `v0.1.0`).
+- **Real UE build in CI** — current `lint.yml` only does vendor-name + JSON/YAML checks. Full compile needs either a self-hosted runner with UE preinstalled or Epic's container registry (requires Epic account linkage). Matrix target: UE 5.7 (the version the plugin declares) and UE 5.8, which it also builds on.
+- **Release packaging per UE version** — the `/release` skill packages with `Scripts/PackagePlugin.bat` and attaches one zip (UE 5.7 only, as of v0.13.0). A zip per UE version needs the CI build above.
+- ✅ **Tagged versioning** — `VersionName` in `DisplayXR.uplugin` matches the release tag (`Release vX.Y.Z` commits).
 
 ---
 
