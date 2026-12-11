@@ -1370,6 +1370,17 @@ void FDisplayXRDevice::SetupViewFamily(FSceneViewFamily& InViewFamily)
 		return;
 	}
 
+	// Scene captures (SceneCaptureUpdateDeferredCapturesInternal, inside the
+	// main family's BeginRenderingViewFamily) call this again with their own
+	// family, whose views already exist. The frame's view config belongs to
+	// the main family, which has no views yet here: re-reading it for a
+	// capture could hand the main family's xrEndFrame another frame's mode.
+	if (InViewFamily.Views.Num() > 0 && InViewFamily.Views[0]
+		&& (InViewFamily.Views[0]->bIsSceneCapture || InViewFamily.Views[0]->bIsReflectionCapture || InViewFamily.Views[0]->bIsPlanarReflection))
+	{
+		return;
+	}
+
 	// Single tunables pusher: the rig on the camera the local player renders from
 	// goes to the session before this frame's locate.
 	if (InViewFamily.Scene)
