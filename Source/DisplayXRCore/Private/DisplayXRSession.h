@@ -158,6 +158,30 @@ struct FDisplayXRRigRaw
 };
 
 /**
+ * Where the 3D panel sits on the desktop (XR_DXR_display_info v16 / v18),
+ * read once at init with the display info. Physical virtual-desktop pixels,
+ * top-down, origin at the primary monitor's top-left: the space a
+ * per-monitor-DPI-aware process (UE's default) places windows in.
+ */
+struct FDisplayXRDesktopPlacement
+{
+	/** The runtime answered with a position (v16 origin or v18 rect). (0,0) is a
+	 *  real answer (a panel that is the primary monitor), so this flag, not the
+	 *  value, says whether there is one. */
+	bool bHasOrigin = false;
+	/** v18 answered: Size, bIsPrimary, bPanelConfirmed and DeviceName are valid. */
+	bool bHasFullInfo = false;
+	FIntPoint Origin = FIntPoint::ZeroValue;
+	/** The monitor's current desktop mode (v18). Zero when only v16 answered. */
+	FIntPoint Size = FIntPoint::ZeroValue;
+	bool bIsPrimary = false;
+	/** v18: the runtime really located a 3D panel there (false = fallback to the
+	 *  primary monitor, e.g. sim_display). */
+	bool bPanelConfirmed = false;
+	FString DeviceName;
+};
+
+/**
  * Cross-platform direct OpenXR session manager.
  *
  * Loads the DisplayXR OpenXR runtime directly (via LoadLibraryW on Windows,
@@ -208,6 +232,9 @@ public:
 
 	/** Get display info (written once at init). */
 	FDisplayXRDisplayInfo GetDisplayInfo() const { return DisplayInfo; }
+
+	/** Where the 3D panel sits on the desktop (written once at init). */
+	FDisplayXRDesktopPlacement GetDesktopPlacement() const { return DesktopPlacement; }
 
 	/** Get current view config (tile layout, driven by display mode). */
 	FDisplayXRViewConfig GetViewConfig() const;
@@ -481,6 +508,7 @@ private:
 
 	// Display info (written once at init)
 	FDisplayXRDisplayInfo DisplayInfo;
+	FDisplayXRDesktopPlacement DesktopPlacement;
 
 	// The rendering modes as last enumerated for the live session. Since
 	// ADR-065 a driver exposes two modes, 0 = 2D and 1 = 3D, and mode 1's

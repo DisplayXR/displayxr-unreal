@@ -13,6 +13,8 @@
 #include "Engine/GameViewportClient.h"
 #include "Slate/SceneViewport.h"
 #include "Misc/EngineVersionComparison.h"
+#include "HAL/PlatformApplicationMisc.h"
+#include "Misc/CommandLine.h"
 #include "UnrealEngine.h"
 #include "DynamicRHI.h"
 #include "SceneInterface.h"   // FSceneInterface::GetWorld (rig manager push)
@@ -27,8 +29,25 @@
 #if PLATFORM_WINDOWS
 #include "Windows/AllowWindowsPlatformTypes.h"
 #include <windows.h>
+#include <shellscalingapi.h>
 #include "Windows/HideWindowsPlatformTypes.h"
+#pragma comment(lib, "Shcore.lib")
 #endif
+
+// Whether window rects are in physical pixels: the process's own DPI
+// awareness, which DisplayXRCore sets to per-monitor at startup. Not
+// FPlatformApplicationMisc::IsHighDPIAwarenessEnabled(): that is Slate's UI
+// scaling switch, which a game has off by default (bAllowHighDPIInGameMode,
+// FSlateApplication::InitHighDPI) while the process still runs per-monitor.
+static bool IsProcessPerMonitorDpiAware()
+{
+#if PLATFORM_WINDOWS
+	PROCESS_DPI_AWARENESS Awareness = PROCESS_DPI_UNAWARE;
+	return SUCCEEDED(GetProcessDpiAwareness(nullptr, &Awareness)) && Awareness == PROCESS_PER_MONITOR_DPI_AWARE;
+#else
+	return FPlatformApplicationMisc::IsHighDPIAwarenessEnabled();
+#endif
+}
 
 // Shared displayxr::math (displayxr-common submodule, Source/ThirdParty).
 // The headers carry their own extern "C" guards.
@@ -54,6 +73,47 @@ static TAutoConsoleVariable<int32> CVarDisplayXRInstancedStereoWorkarounds(
 	TEXT("1 (default): force r.SkyLight.RealTimeReflectionCapture=0 (UE 5.7's real-time sky-light capture takes a bitwise snapshot of the view and re-runs frustum setup on it, which double-releases the instanced-stereo culling frustum and crashes the game within seconds — verified with UE's own OpenXR plugin too; sky lights fall back to their captured cubemap) and r.Nanite.MultipleSceneViewsInOnePass=0 (UE 5.7's single-pass Nanite export writes the secondary eye's motion vectors using the primary view's viewport, so moving Nanite meshes shimmer in the right eye under TSR, Lumen, SSR and motion blur; Nanite draws one pass per eye instead).\n")
 	TEXT("0: leave the engine alone."),
 	ECVF_ReadOnly);
+
+// Open on the 3D display (#93). Read when the game window is placed.
+static TAutoConsoleVariable<int32> CVarDisplayXROpenOnDisplay(
+	TEXT("r.DisplayXR.OpenOnDisplay"),
+	1,
+	TEXT("Packaged / standalone game: open the game window on the 3D display.\n")
+	TEXT("1 (default): fullscreen modes are placed on the panel through GetHMDMonitorInfo, and a windowed game is moved onto the panel and centred once at start. Skipped when -WinX/-WinY is given, when the runtime did not confirm a 3D panel, or when the panel is the primary monitor.\n")
+	TEXT("0: leave the window where Windows and UE put it."),
+	ECVF_Default);
+
+#include "Misc/ConfigCacheIni.h"
+
+static bool IsOpenOnDisplayOn()
+{
+	return CVarDisplayXROpenOnDisplay.GetValueOnAnyThread() != 0;
+}
+
+// r.DisplayXR.OpenOnDisplay at PostConfigInit (SeedGameWindowPosition): the
+// project's [ConsoleVariables] / [SystemSettings] values are not applied to
+// console variables yet, so read them here, [ConsoleVariables] first: UE
+// applies it after [SystemSettings], so it wins. From the first frame on the
+// console variable alone decides.
+static bool IsOpenOnDisplayOnAtStartup()
+{
+	if (!IsOpenOnDisplayOn())
+	{
+		return false;
+	}
+	if (GConfig)
+	{
+		for (const TCHAR* Section : {TEXT("ConsoleVariables"), TEXT("SystemSettings")})
+		{
+			FString Value;
+			if (GConfig->GetString(Section, TEXT("r.DisplayXR.OpenOnDisplay"), Value, GEngineIni))
+			{
+				return FCString::Atoi(*Value) != 0;
+			}
+		}
+	}
+	return true;
+}
 
 // =============================================================================
 // PIE-instrumentation helpers (Phase 1 of EditorPreviewNative.md investigation)
@@ -566,7 +626,281 @@ void FDisplayXRDevice::EnableHMD(bool bEnable)
 
 bool FDisplayXRDevice::GetHMDMonitorInfo(MonitorInfo& MonitorDesc)
 {
+	// UE asks this when it sizes the game window (FSceneViewport::ResizeFrame,
+	// after it has set the new window mode). With the panel's desktop rect here
+	// a fullscreen or windowed-fullscreen window goes onto the 3D display at
+	// the panel's own size (#93): a lower resolution would not match the weave.
+	// UE applies the rect in windowed mode too, so it is left empty there
+	// (PlaceGameWindowOnDisplay moves a windowed game), and also in the
+	// editor, when the runtime did not confirm a 3D panel, when the process is
+	// not DPI aware (the rect is in physical pixels), or when
+	// r.DisplayXR.OpenOnDisplay is 0.
+	MonitorDesc = MonitorInfo();
+	const FDisplayXRDesktopPlacement P = FDisplayXRPlatform::GetDesktopPlacement();
+	TSharedPtr<SWindow> Window = (GEngine && GEngine->GameViewport) ? GEngine->GameViewport->GetWindow() : nullptr;
+	const bool bFullscreenWindow = Window.IsValid() && Window->GetWindowMode() != EWindowMode::Windowed;
+	if (!GIsEditor && CVarDisplayXROpenOnDisplay.GetValueOnAnyThread() != 0
+		&& bFullscreenWindow && IsProcessPerMonitorDpiAware()
+		&& P.bHasFullInfo && P.bPanelConfirmed)
+	{
+		MonitorDesc.MonitorName = P.DeviceName;
+		MonitorDesc.DesktopX = P.Origin.X;
+		MonitorDesc.DesktopY = P.Origin.Y;
+		MonitorDesc.ResolutionX = MonitorDesc.WindowSizeX = P.Size.X;
+		MonitorDesc.ResolutionY = MonitorDesc.WindowSizeY = P.Size.Y;
+		// UE applies the rect only when DesktopX/Y > 0 or when told to test the
+		// resolution. A panel left of or above the primary has a negative offset.
+		MonitorDesc.bShouldTestResolution = true;
+	}
 	return true;
+}
+
+bool FDisplayXRDevice::bSeededGameWindowPosition = false;
+
+void FDisplayXRDevice::SeedGameWindowPosition()
+{
+#if PLATFORM_WINDOWS
+	// UGameEngine::CreateGameWindow creates the game window centred on the
+	// primary monitor and shows it; only the first ResizeFrame then moves it to
+	// the HMD monitor (GetHMDMonitorInfo), so it flashed on the primary first.
+	// -WinX/-WinY are the only position CreateGameWindow takes, so seed them
+	// with the panel origin before it runs. A game's own -WinX/-WinY win.
+	if (GIsEditor || IsRunningCommandlet() || !IsOpenOnDisplayOnAtStartup() || !IsProcessPerMonitorDpiAware())
+	{
+		return;
+	}
+	int32 Unused = 0;
+	if (FParse::Value(FCommandLine::Get(), TEXT("WinX="), Unused) || FParse::Value(FCommandLine::Get(), TEXT("WinY="), Unused))
+	{
+		return;
+	}
+	const FDisplayXRDesktopPlacement P = FDisplayXRPlatform::GetDesktopPlacement();
+	if (!P.bHasFullInfo || !P.bPanelConfirmed || P.bIsPrimary)
+	{
+		return;
+	}
+	FCommandLine::Append(*FString::Printf(TEXT(" -WinX=%d -WinY=%d"), P.Origin.X, P.Origin.Y));
+	bSeededGameWindowPosition = true;
+	UE_LOG(LogDisplayXRDevice, Log, TEXT("Open on the 3D display: the game window is created on the panel at %d,%d (-WinX/-WinY seeded)"),
+		P.Origin.X, P.Origin.Y);
+#endif
+}
+
+void FDisplayXRDevice::PlaceGameWindowOnDisplay()
+{
+#if PLATFORM_WINDOWS
+	if (GIsEditor)
+	{
+		WindowPlacementStage = 2;
+		return;
+	}
+	TSharedPtr<SWindow> Window = (GEngine && GEngine->GameViewport) ? GEngine->GameViewport->GetWindow() : nullptr;
+	if (!Window.IsValid() || !Window->IsVisible())
+	{
+		return; // not shown yet: try again next frame
+	}
+
+	if (WindowPlacementStage >= 2)
+	{
+		// Later switches into windowed fullscreen: UE puts the window on the
+		// panel (ResizeFrame, GetHMDMonitorInfo), and when it came from a
+		// monitor with another scale, UE 5.7 then applies Windows' suggested
+		// rect for the DPI change, which resizes it off the panel. Fit it back
+		// once per switch, after the change has settled.
+		if (Window->GetWindowMode() != EWindowMode::WindowedFullscreen)
+		{
+			FullscreenFitFrames = 0;
+			bFullscreenFitDone = false;
+			return;
+		}
+		if (bFullscreenFitDone || ++FullscreenFitFrames < 10)
+		{
+			return;
+		}
+		bFullscreenFitDone = true;
+		const FDisplayXRDesktopPlacement Panel = FDisplayXRPlatform::GetDesktopPlacement();
+		if (!IsOpenOnDisplayOn() || !IsProcessPerMonitorDpiAware() || !Panel.bHasFullInfo || !Panel.bPanelConfirmed)
+		{
+			return;
+		}
+		const FVector2D PanelOrigin(Panel.Origin.X, Panel.Origin.Y);
+		const FVector2D PanelSize(Panel.Size.X, Panel.Size.Y);
+		const FVector2D Pos = Window->GetPositionInScreen();
+		const FVector2D Size = Window->GetSizeInScreen();
+		if (!Pos.Equals(PanelOrigin, 0.5f) || !Size.Equals(PanelSize, 0.5f))
+		{
+			Window->ReshapeWindow(PanelOrigin, PanelSize);
+			UE_LOG(LogDisplayXRDevice, Log, TEXT("Open on the 3D display: windowed fullscreen was %.0fx%.0f at %.0f,%.0f: fitted to the panel"),
+				Size.X, Size.Y, Pos.X, Pos.Y);
+		}
+		return;
+	}
+
+	const FDisplayXRDesktopPlacement P = FDisplayXRPlatform::GetDesktopPlacement();
+	auto Finish = [this](const FString& Why)
+	{
+		UE_LOG(LogDisplayXRDevice, Log, TEXT("Open on the 3D display: %s"), *Why);
+		WindowPlacementStage = 2;
+	};
+
+	if (WindowPlacementStage == 0)
+	{
+		int32 Unused = 0;
+		// A seeded window is already on the panel: finish its placement.
+		if (!bSeededGameWindowPosition && !IsOpenOnDisplayOn())
+		{
+			return Finish(TEXT("off (r.DisplayXR.OpenOnDisplay 0)"));
+		}
+		if (Window->GetWindowMode() == EWindowMode::WindowedFullscreen && P.bHasFullInfo && P.bPanelConfirmed
+			&& IsProcessPerMonitorDpiAware())
+		{
+			// UE already put it on the panel (GetHMDMonitorInfo). Moving there
+			// from a monitor with another DPI makes Windows send a DPI change,
+			// and UE resizes the window by the DPI ratio: step 2 checks it.
+			bWindowPlacementFillsPanel = true;
+			WindowPlacementStage = 1;
+			WindowPlacementFramesLeft = 10;
+			return;
+		}
+		if (Window->GetWindowMode() != EWindowMode::Windowed)
+		{
+			return Finish(TEXT("fullscreen window: UE places it from GetHMDMonitorInfo"));
+		}
+		if (!bSeededGameWindowPosition
+			&& (FParse::Value(FCommandLine::Get(), TEXT("WinX="), Unused) || FParse::Value(FCommandLine::Get(), TEXT("WinY="), Unused)))
+		{
+			return Finish(TEXT("-WinX/-WinY given: the window stays where the command line put it"));
+		}
+		if (!IsProcessPerMonitorDpiAware())
+		{
+			// The runtime's rect is in physical pixels; a DPI-unaware process
+			// would place the window wrong on a mixed-DPI desktop.
+			return Finish(TEXT("the process is not per-monitor DPI-aware: the window stays where it opened"));
+		}
+		if (!P.bHasOrigin)
+		{
+			return Finish(TEXT("the runtime gave no panel position"));
+		}
+		if (P.bHasFullInfo && !P.bPanelConfirmed)
+		{
+			return Finish(TEXT("the runtime did not confirm a 3D panel: the window stays where it opened"));
+		}
+		if (P.bHasFullInfo && P.bIsPrimary)
+		{
+			return Finish(TEXT("the panel is the primary monitor: the window already opens there"));
+		}
+		const FVector2D Pos = Window->GetPositionInScreen();
+		const FVector2D Size = Window->GetSizeInScreen();
+		const FVector2D Centre = Pos + Size * 0.5f;
+		const bool bOnPanel = P.bHasFullInfo && Centre.X >= P.Origin.X && Centre.Y >= P.Origin.Y
+			&& Centre.X < P.Origin.X + P.Size.X && Centre.Y < P.Origin.Y + P.Size.Y;
+		if (bSeededGameWindowPosition && bOnPanel)
+		{
+			// Created on the panel (seeded -WinX/-WinY): no DPI change to wait
+			// for, only the fit and centring of step 2. (Not when something
+			// else placed it, such as a saved window position.)
+			WindowPlacementStage = 1;
+			WindowPlacementFramesLeft = 1;
+			return;
+		}
+		if (bOnPanel)
+		{
+			return Finish(TEXT("the window is already on the panel"));
+		}
+
+		// Step 1: put the window on the panel. Windows then sends the panel's
+		// DPI change, and UE rescales the window for it.
+		Window->MoveWindowTo(FVector2D(P.Origin.X, P.Origin.Y));
+		UE_LOG(LogDisplayXRDevice, Log, TEXT("Open on the 3D display: moved the window from %.0f,%.0f onto the panel at %d,%d"),
+			Pos.X, Pos.Y, P.Origin.X, P.Origin.Y);
+		if (!P.bHasFullInfo)
+		{
+			return Finish(TEXT("done (runtime without the panel size: no centring)"));
+		}
+		WindowPlacementStage = 1;
+		WindowPlacementFramesLeft = 10;
+		return;
+	}
+
+	// Step 2: once the DPI change has settled.
+	if (--WindowPlacementFramesLeft > 0)
+	{
+		return;
+	}
+	const FVector2D PanelOrigin(P.Origin.X, P.Origin.Y);
+	const FVector2D PanelSize(P.Size.X, P.Size.Y);
+
+	if (bWindowPlacementFillsPanel)
+	{
+		// A windowed-fullscreen window must cover exactly the panel.
+		if (Window->GetWindowMode() != EWindowMode::WindowedFullscreen)
+		{
+			return Finish(TEXT("the window mode changed: placement stopped"));
+		}
+		const FVector2D Pos = Window->GetPositionInScreen();
+		const FVector2D Size = Window->GetSizeInScreen();
+		if (Pos.Equals(PanelOrigin, 0.5f) && Size.Equals(PanelSize, 0.5f))
+		{
+			return Finish(TEXT("windowed fullscreen covers the panel"));
+		}
+		Window->ReshapeWindow(PanelOrigin, PanelSize);
+		return Finish(FString::Printf(TEXT("windowed fullscreen was %.0fx%.0f at %.0f,%.0f after the DPI change: fitted to the panel"),
+			Size.X, Size.Y, Pos.X, Pos.Y));
+	}
+
+	// Windowed: fit the window, frame included, into the panel's work area
+	// (no taskbar, title bar on screen) and centre it there.
+	if (Window->GetWindowMode() != EWindowMode::Windowed)
+	{
+		return Finish(TEXT("the window mode changed: placement stopped"));
+	}
+	FVector2D WorkOrigin = PanelOrigin;
+	FVector2D WorkSize = PanelSize;
+	FVector2D FrameTopLeft(0.0f, 0.0f);     // frame thickness left and above the client area
+	FVector2D FrameTotal(0.0f, 0.0f);       // left + right, top + bottom
+	const TSharedPtr<FGenericWindow> Native = Window->GetNativeWindow();
+	if (HWND Hwnd = Native.IsValid() ? (HWND)Native->GetOSWindowHandle() : nullptr)
+	{
+		const RECT PanelRect = {P.Origin.X, P.Origin.Y, P.Origin.X + P.Size.X, P.Origin.Y + P.Size.Y};
+		MONITORINFO MI = {};
+		MI.cbSize = sizeof(MI);
+		if (HMONITOR Monitor = ::MonitorFromRect(&PanelRect, MONITOR_DEFAULTTONULL))
+		{
+			if (::GetMonitorInfoW(Monitor, &MI))
+			{
+				WorkOrigin = FVector2D(MI.rcWork.left, MI.rcWork.top);
+				WorkSize = FVector2D(MI.rcWork.right - MI.rcWork.left, MI.rcWork.bottom - MI.rcWork.top);
+			}
+		}
+		RECT WindowRect = {};
+		RECT ClientRect = {};
+		POINT ClientTopLeft = {0, 0};
+		if (::GetWindowRect(Hwnd, &WindowRect) && ::GetClientRect(Hwnd, &ClientRect) && ::ClientToScreen(Hwnd, &ClientTopLeft))
+		{
+			FrameTopLeft = FVector2D(ClientTopLeft.x - WindowRect.left, ClientTopLeft.y - WindowRect.top);
+			FrameTotal = FVector2D((WindowRect.right - WindowRect.left) - ClientRect.right,
+				(WindowRect.bottom - WindowRect.top) - ClientRect.bottom);
+		}
+	}
+	// SWindow positions and sizes are the client area's.
+	const FVector2D Size = Window->GetClientSizeInScreen();
+	const FVector2D MaxSize = FVector2D::Max(WorkSize - FrameTotal, FVector2D(1.0f, 1.0f));
+	const FVector2D NewSize(FMath::Min(Size.X, MaxSize.X), FMath::Min(Size.Y, MaxSize.Y));
+	const FVector2D Outer = NewSize + FrameTotal;
+	const FVector2D NewPos = WorkOrigin + FVector2D::Max((WorkSize - Outer) * 0.5f, FVector2D::ZeroVector) + FrameTopLeft;
+	if (!NewSize.Equals(Size, 0.5f))
+	{
+		Window->ReshapeWindow(NewPos, NewSize);
+	}
+	else
+	{
+		Window->MoveWindowTo(NewPos);
+	}
+	Finish(FString::Printf(TEXT("window %.0fx%.0f centred on the panel '%s' at %.0f,%.0f"),
+		NewSize.X, NewSize.Y, *P.DeviceName, NewPos.X, NewPos.Y));
+#else
+	WindowPlacementStage = 2;
+#endif
 }
 
 void FDisplayXRDevice::GetFieldOfView(float& InOutHFOVInDegrees, float& InOutVFOVInDegrees) const
@@ -1106,9 +1440,16 @@ void FDisplayXRDevice::UpdateViewport(bool bUseSeparateRenderTarget, const FView
 	FXRRenderTargetManager::UpdateViewport(bUseSeparateRenderTarget, Viewport, ViewportWidget);
 	UpdateGameWindow(ViewportWidget);
 }
-#else
+#endif
+
 bool FDisplayXRDevice::OnStartGameFrame(FWorldContext& WorldContext)
 {
+	// Open on the 3D display (#93), on every engine version. Placed before
+	// UpdateGameWindow, as on 5.7, where UpdateGameWindow runs later in the
+	// frame (UpdateViewport, at the viewport draw).
+	PlaceGameWindowOnDisplay();
+
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
 	// UE 5.8 no longer calls IStereoRenderTargetManager::UpdateViewport, which
 	// is where this device found the game window, created the compositor and
 	// ticked it (#92). Do the same at the start of each world tick, for that
@@ -1130,9 +1471,9 @@ bool FDisplayXRDevice::OnStartGameFrame(FWorldContext& WorldContext)
 	}
 	TSharedPtr<SViewport> Widget = Client->GetGameViewportWidget();
 	UpdateGameWindow(Widget.Get());
+#endif
 	return false;
 }
-#endif
 
 void FDisplayXRDevice::UpdateGameWindow(SViewport* ViewportWidget)
 {
