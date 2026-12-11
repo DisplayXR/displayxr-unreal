@@ -5,6 +5,7 @@
 
 #include "CoreMinimal.h"
 #include "HAL/CriticalSection.h"
+#include "Async/Future.h"
 #include "DisplayXRTypes.h"
 
 // Include our bundled OpenXR headers (not from UE's OpenXRHMD module)
@@ -251,11 +252,36 @@ public:
 
 	/**
 	 * True once the loss was of the instance (XrEventDataInstanceLossPending,
-	 * or XR_ERROR_INSTANCE_LOST: over IPC, the service stopped). The instance is
-	 * not re-created, so no later session can start in this process. Never
-	 * cleared. Any thread.
+	 * or XR_ERROR_INSTANCE_LOST: over IPC, the service stopped). No session can
+	 * start on it; cleared when PollInstanceRecreate puts a new instance in
+	 * place. Any thread.
 	 */
 	bool IsInstanceLost() const { return bInstanceLost.Load(); }
+
+	/** PollInstanceRecreate's answer. Ready and Failed are returned once. */
+	enum class EInstanceRecreate : uint8
+	{
+		Idle,     // nothing running
+		Running,  // the worker is still in the runtime
+		Ready,    // a new instance and system are in place
+		Failed,   // the runtime gave no instance; the session has none now
+	};
+
+	/**
+	 * After a loss, with no compositor thread running: destroy the session if
+	 * one is left, drop the old instance, and create a new instance and system
+	 * on a worker thread. The runtime then picks its display again (the
+	 * display, or sim_display if that is gone). On a worker because
+	 * xrCreateInstance can take long: over IPC the runtime starts its service
+	 * and waits for it. Until PollInstanceRecreate returns, the session has no
+	 * instance, so nothing else calls into the runtime. Game thread. False when
+	 * one is already running or no runtime is loaded.
+	 */
+	bool BeginInstanceRecreate();
+
+	/** Game thread. On Ready the new instance is stored, its action set
+	 *  created and the display info read again, and the loss is cleared. */
+	EInstanceRecreate PollInstanceRecreate();
 
 	/** Compositor thread: flag the loss (see IsSessionLost) and park the frame
 	 *  loop. Why names the source, for the log; bInstance marks an instance
@@ -445,12 +471,29 @@ public:
 private:
 	bool LoadOpenXRLoader();
 	void UnloadOpenXRLoader();
+	/** A created instance and system, and the optional extensions it enabled. */
+	struct FCreatedInstance
+	{
+		XrInstance Instance = XR_NULL_HANDLE;
+		XrSystemId SystemId = XR_NULL_SYSTEM_ID;
+		uint32 ViewRigExtensionVersion = 0;
+		bool bHasViewRig = false;
+		bool bHasDisplayZones = false;
+		bool bHasHandTracking = false;
+		bool bHasStylusInteraction = false;
+	};
+	/** CreateInstanceAndSystem, then AdoptInstance. */
 	bool CreateInstance();
+	/** Probe the extensions, xrCreateInstance, xrGetSystem. Writes nothing but
+	 *  Out, so the recreate worker can run it without this object. */
+	static bool CreateInstanceAndSystem(PFN_xrGetInstanceProcAddr GetProcAddr, FCreatedInstance& Out);
+	/** Store a created instance and create its action set. Game thread. */
+	void AdoptInstance(const FCreatedInstance& Created);
 	/** Enumerate instance extensions and test for one by name. Must be called
 	 *  before xrCreateInstance — requesting an unsupported extension fails it. */
-	bool IsInstanceExtensionSupported(const char* Name) const;
+	static bool IsInstanceExtensionSupported(PFN_xrGetInstanceProcAddr GetProcAddr, const char* Name);
 	/** Same enumeration, returning the advertised extensionVersion (0 = absent). */
-	uint32 GetInstanceExtensionVersion(const char* Name) const;
+	static uint32 GetInstanceExtensionVersion(PFN_xrGetInstanceProcAddr GetProcAddr, const char* Name);
 	/** Bare (graphics-less) session — Mac/Linux only; Windows uses
 	 *  CreateSessionWithGraphics exclusively. */
 	bool CreateSession();
@@ -523,6 +566,9 @@ private:
 	TAtomic<bool> bSessionLost{false};
 	// Set with bSessionLost when the instance went too (IsInstanceLost).
 	TAtomic<bool> bInstanceLost{false};
+	// The worker BeginInstanceRecreate started; its result is the new instance
+	// (XR_NULL_HANDLE when the runtime gave none). Game thread only.
+	TFuture<FCreatedInstance> InstanceRecreate;
 	// XR_DXR_view_rig availability, probed before xrCreateInstance.
 	bool bHasViewRig = false;
 	// Its advertised extensionVersion (0 = absent). Gates ONLY the rig-scoped

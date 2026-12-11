@@ -226,11 +226,26 @@ private:
 	 * Game thread, from UpdateGameWindow, once the session reports itself lost:
 	 * the compositor thread has parked. Flush rendering (UE may still hold the
 	 * swapchain images as viewport targets), destroy the compositor (thread,
-	 * swapchain, overlay window), then the lost session; the instance stays
-	 * until module shutdown. Under the shell the app exits instead of falling
-	 * back to 2D, because UE's own window stays hidden there.
+	 * swapchain, overlay window), then the lost session, and arm
+	 * TickLossRecovery. Under the shell the app exits instead of falling back
+	 * to 2D, because UE's own window stays hidden there.
 	 */
 	void ShutdownCompositorAfterSessionLoss();
+
+	/** Create the compositor, and with it the session, for this window (or the
+	 *  editor's override window). False, with no compositor, when there is no
+	 *  D3D device or window, or the compositor could not start. */
+	bool TryCreateCompositor(void* WindowHandle);
+
+	/**
+	 * After a loss, while UE renders 2D: bring 3D back. Once the wait is over,
+	 * re-create the runtime instance on a worker thread
+	 * (FDisplayXRSession::BeginInstanceRecreate), then create the compositor
+	 * and the session on it here. Stereo turns on at the next OnStartGameFrame.
+	 * A failed try doubles the wait, up to a cap. Game thread, from
+	 * UpdateGameWindow.
+	 */
+	void TickLossRecovery(void* WindowHandle);
 
 	FDisplayXRSession* Session = nullptr;
 	TUniquePtr<FDisplayXRCompositor> Compositor;
@@ -290,9 +305,25 @@ private:
 	// (IsStereoUnavailable). Only UpdateGameWindow sets it, on the game thread
 	// before the frame's draw, so stereo never flips in the middle of a frame
 	// (the compositor thread flags a loss at any time; see
-	// FDisplayXRSession::IsSessionLost). RearmCompositorCreation() clears it.
+	// FDisplayXRSession::IsSessionLost). RearmCompositorCreation() clears it,
+	// and so does OnStartGameFrame once TickLossRecovery brought 3D back.
 	// Read from any thread like IsStereoEnabled().
 	TAtomic<bool> bStereoUnavailable{false};
+
+	// Loss recovery (TickLossRecovery). Game thread only. Armed by
+	// ShutdownCompositorAfterSessionLoss (not under the shell, not with
+	// r.DisplayXR.RecoverAfterLoss 0), disarmed once a compositor runs again.
+	bool bLossRecoveryArmed = false;
+	double LossRecoveryDelay = 0.0;      // seconds until the next try
+	double LossRecoveryNextTime = 0.0;   // FPlatformTime::Seconds()
+	double LossRecoveredTime = -1.0;     // when 3D last came back; -1: never
+	// The compositor came back: OnStartGameFrame turns stereo on, before that
+	// frame's viewport draw picks its render target, so it never turns on in
+	// the middle of a frame (UpdateViewport, on UE 5.7, runs after that pick).
+	bool bStereoResumePending = false;
+	// Editor: from a play session's end to the next re-arm. No compositor may
+	// be built then (see ShutdownCompositorForSessionEnd).
+	bool bBetweenPlaySessions = false;
 
 	// Host game window HWND, re-cached each UpdateGameWindow. Used per-frame in
 	// ComputeViews to compute window-relative Kooima inputs (eye offset + screen

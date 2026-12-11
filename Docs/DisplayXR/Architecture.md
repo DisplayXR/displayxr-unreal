@@ -128,17 +128,40 @@ calls):
 | `STOPPING` | `xrEndSession`; the frame loop parks (no frame calls, the game thread gets no image). |
 | `READY` after a stop | `xrBeginSession` again; the parked loop submits empty frames until `VISIBLE`, then the frame loop resumes. |
 | `EXITING` | Requests engine exit, once. |
-| `LOSS_PENDING`, instance loss pending, or `XR_ERROR_SESSION_LOST` / `XR_ERROR_INSTANCE_LOST` from a frame call or `xrPollEvent` | The loop parks for good. On its next `UpdateGameWindow` the device destroys the compositor and the session (the instance stays), and reports stereo off from that frame on, so UE renders one normal 2D view. The editor's in-tab preview stops drawing the last woven frame. Under the shell, where UE's own window is hidden, the app exits instead. |
+| `LOSS_PENDING`, instance loss pending, or `XR_ERROR_SESSION_LOST` / `XR_ERROR_INSTANCE_LOST` from a frame call or `xrPollEvent` | The loop parks for good. On its next `UpdateGameWindow` the device destroys the compositor and the session, and reports stereo off from that frame on, so UE renders one normal 2D view. The editor's in-tab preview stops drawing the last woven frame. Then the device tries to bring 3D back with a new instance (see below). Under the shell, where UE's own window is hidden, the app exits instead. |
 
 If the compositor cannot start (UE not on D3D12, session creation fails, the
 session never begins), the device also reports stereo off and UE renders 2D.
 Stereo only turns off in `UpdateGameWindow` (called from `UpdateViewport` on
 UE 5.7, from `OnStartGameFrame` on UE 5.8), on the game thread before the
 frame's draw, so it never changes in the middle of a frame. The editor
-re-arms both at the next play session; a game stays 2D for the rest of the
-run. After an instance loss (over IPC: the service stopped) no new session
-can start, because the instance is not re-created: the editor stays 2D until
-it is restarted, and the log says so.
+re-arms both at the next play session. A game whose 3D could not start stays
+2D for the rest of the run.
+
+After a loss, while UE renders 2D, the device tries to bring 3D back
+(`FDisplayXRDevice::TickLossRecovery`, called from `UpdateGameWindow`):
+
+1. After a wait (2 s at first), `FDisplayXRSession::BeginInstanceRecreate`
+   drops the old instance and creates a new instance and system on a worker
+   thread. The old instance is destroyed first, because the runtime keeps one
+   live instance per process. Over IPC `xrCreateInstance` starts the service
+   again and waits for it, which can take seconds, so it never runs on the
+   game thread. Until the worker is done the session has no instance, and
+   nothing calls into the runtime.
+2. When the worker is done, the game thread adopts the new instance (action
+   set, display info) and creates the compositor and the session on it, as at
+   start. The runtime has picked its display again: the display if it is
+   back, sim_display if not. Both count as success.
+3. Stereo turns back on at the next `OnStartGameFrame`, before that frame's
+   viewport draw picks its render target.
+
+A failed try doubles the wait, up to 30 s. A new loss soon after 3D came back
+keeps growing the wait rather than starting over. The editor pauses the tries
+between play sessions and tries at once when the next one starts. At exit,
+`FDisplayXRSession::Shutdown` waits up to 3 s for a worker still in
+`xrCreateInstance`; if it is still there, the runtime is left loaded rather
+than unloaded under it. `r.DisplayXR.RecoverAfterLoss 0` turns the tries off:
+the game then stays 2D until it is restarted.
 
 ## Component interface (game code)
 

@@ -192,26 +192,8 @@ bool FDisplayXRPIEPreview::TryStart(TSharedRef<SViewport> ViewportWidget)
 	// The woven texture appears once the compositor initializes (deferred to
 	// the first viewport draw). Poll on the game thread and hand the ref to
 	// the render thread exactly once.
-	WovenPollTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
-		[this](float) -> bool
-		{
-			FTextureRHIRef Woven = FDisplayXRCoreModule::GetWovenTextureRHI_GameThread();
-			if (!Woven.IsValid())
-			{
-				return true; // keep polling
-			}
-			FDisplayXRPIEPreview* Self = this;
-			ENQUEUE_RENDER_COMMAND(SetDisplayXRWovenTexture)(
-				[Self, Woven](FRHICommandListImmediate&)
-				{
-					Self->WovenTexture_RT = Woven;
-				});
-			UE_LOG(LogDisplayXRPIEPreview, Log, TEXT("Woven texture published to the presenter (%ux%u)"),
-				Woven->GetSizeX(), Woven->GetSizeY());
-			bWovenPublished = true;
-			WovenPollTicker.Reset();
-			return false;
-		}));
+	WovenPollTicker = FTSTicker::GetCoreTicker().AddTicker(
+		FTickerDelegate::CreateRaw(this, &FDisplayXRPIEPreview::PollWovenTexture));
 
 	// M3 live glue: track the viewport every editor tick while active.
 	UpdateTicker = FTSTicker::GetCoreTicker().AddTicker(
@@ -226,6 +208,26 @@ bool FDisplayXRPIEPreview::TryStart(TSharedRef<SViewport> ViewportWidget)
 	return true;
 }
 
+bool FDisplayXRPIEPreview::PollWovenTexture(float /*DeltaTime*/)
+{
+	FTextureRHIRef Woven = FDisplayXRCoreModule::GetWovenTextureRHI_GameThread();
+	if (!Woven.IsValid())
+	{
+		return true; // keep polling
+	}
+	FDisplayXRPIEPreview* Self = this;
+	ENQUEUE_RENDER_COMMAND(SetDisplayXRWovenTexture)(
+		[Self, Woven](FRHICommandListImmediate&)
+		{
+			Self->WovenTexture_RT = Woven;
+		});
+	UE_LOG(LogDisplayXRPIEPreview, Log, TEXT("Woven texture published to the presenter (%ux%u)"),
+		Woven->GetSizeX(), Woven->GetSizeY());
+	bWovenPublished = true;
+	WovenPollTicker.Reset();
+	return false;
+}
+
 bool FDisplayXRPIEPreview::TickUpdate(float /*DeltaTime*/)
 {
 	check(IsInGameThread());
@@ -236,7 +238,8 @@ bool FDisplayXRPIEPreview::TickUpdate(float /*DeltaTime*/)
 
 	// The session was lost mid-play: the device tore the compositor down and
 	// UE now renders 2D into the viewport. Stop blitting the last woven frame
-	// over it; the next play session starts the preview afresh.
+	// over it, and poll again: if the device brings 3D back in this play
+	// session, its new compositor has a new woven texture.
 	if (bWovenPublished && !FDisplayXRCoreModule::HasCompositor_GameThread())
 	{
 		bWovenPublished = false;
@@ -248,6 +251,11 @@ bool FDisplayXRPIEPreview::TickUpdate(float /*DeltaTime*/)
 			});
 		UE_LOG(LogDisplayXRPIEPreview, Log,
 			TEXT("Compositor gone (session lost): the preview no longer covers the viewport"));
+		if (!WovenPollTicker.IsValid())
+		{
+			WovenPollTicker = FTSTicker::GetCoreTicker().AddTicker(
+				FTickerDelegate::CreateRaw(this, &FDisplayXRPIEPreview::PollWovenTexture));
+		}
 	}
 
 	TSharedPtr<SViewport> Widget = ViewportWidgetWeak.Pin();

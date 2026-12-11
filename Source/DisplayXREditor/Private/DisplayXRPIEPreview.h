@@ -80,6 +80,11 @@ private:
 	 *  tracking, settle-debounced resize, full restart on window change. */
 	bool TickUpdate(float DeltaTime);
 
+	/** Ticker (WovenPollTicker): hands the compositor's woven texture to the
+	 *  render thread once it exists. Runs from TryStart, and again after a
+	 *  session loss in case the device brings 3D back. */
+	bool PollWovenTexture(float DeltaTime);
+
 	void* ProxyHWND = nullptr;
 
 	/** Identity only — compared, never dereferenced, on the render thread.
