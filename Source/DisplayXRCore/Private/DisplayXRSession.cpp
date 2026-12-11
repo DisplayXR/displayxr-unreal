@@ -1534,7 +1534,10 @@ bool FDisplayXRSession::RequestDisplayMode(bool bMode3D)
 		if (const XrDisplayRenderingModeInfoDXR* M = FindModeForKind(RenderingModes, bMode3D))
 		{
 			ModeIndex = (int32)M->modeIndex;
-			bAlreadyActive = ModeIndex == AppliedModeIndex;
+			// Only when nothing is in flight: after a 3D request that has not
+			// been answered yet, a 2D request must still go out, or the 3D
+			// switch would land after it and win.
+			bAlreadyActive = ModeIndex == AppliedModeIndex && PendingModeRequest.Load() < 0;
 		}
 	}
 
@@ -2092,10 +2095,9 @@ void FDisplayXRSession::PumpEvents()
 			}
 			if (bKnown)
 			{
-				if (PendingModeRequest.Load() == (bNow3D ? 1 : 0))
-				{
-					PendingModeRequest.Store(-1);
-				}
+				// CompareExchange: a request the game makes meanwhile stays pending.
+				int32 Answered = bNow3D ? 1 : 0;
+				PendingModeRequest.CompareExchange(Answered, -1);
 				UDisplayXREventsSubsystem::BroadcastDisplayModeChanged(bNow3D);
 			}
 		}
@@ -2144,10 +2146,8 @@ void FDisplayXRSession::PumpEvents()
 			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: display hardware is now in %s (the tile layout follows the rendering mode, not this)"),
 				HS->hardwareDisplay3D ? TEXT("3D") : TEXT("2D"));
 			// The hardware part of our own request took: nothing is pending.
-			if (PendingModeRequest.Load() == (HS->hardwareDisplay3D ? 1 : 0))
-			{
-				PendingModeRequest.Store(-1);
-			}
+			int32 Answered = HS->hardwareDisplay3D ? 1 : 0;
+			PendingModeRequest.CompareExchange(Answered, -1);
 		}
 		EventData = {XR_TYPE_EVENT_DATA_BUFFER};
 	}
