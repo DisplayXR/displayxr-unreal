@@ -502,6 +502,38 @@ bool FDisplayXRDevice::GetHMDMonitorInfo(MonitorInfo& MonitorDesc)
 	return true;
 }
 
+bool FDisplayXRDevice::bSeededGameWindowPosition = false;
+
+void FDisplayXRDevice::SeedGameWindowPosition()
+{
+#if PLATFORM_WINDOWS
+	// UGameEngine::CreateGameWindow creates the game window centred on the
+	// primary monitor and shows it; only the first ResizeFrame then moves it to
+	// the HMD monitor (GetHMDMonitorInfo), so it flashed on the primary first.
+	// -WinX/-WinY are the only position CreateGameWindow takes, so seed them
+	// with the panel origin before it runs. A game's own -WinX/-WinY win.
+	if (GIsEditor || IsRunningCommandlet() || CVarDisplayXROpenOnDisplay.GetValueOnAnyThread() == 0
+		|| !FPlatformApplicationMisc::IsHighDPIAwarenessEnabled())
+	{
+		return;
+	}
+	int32 Unused = 0;
+	if (FParse::Value(FCommandLine::Get(), TEXT("WinX="), Unused) || FParse::Value(FCommandLine::Get(), TEXT("WinY="), Unused))
+	{
+		return;
+	}
+	const FDisplayXRDesktopPlacement P = FDisplayXRPlatform::GetDesktopPlacement();
+	if (!P.bHasFullInfo || !P.bPanelConfirmed || P.bIsPrimary)
+	{
+		return;
+	}
+	FCommandLine::Append(*FString::Printf(TEXT(" -WinX=%d -WinY=%d"), P.Origin.X, P.Origin.Y));
+	bSeededGameWindowPosition = true;
+	UE_LOG(LogDisplayXRDevice, Log, TEXT("Open on the 3D display: the game window is created on the panel at %d,%d (-WinX/-WinY seeded)"),
+		P.Origin.X, P.Origin.Y);
+#endif
+}
+
 bool FDisplayXRDevice::OnStartGameFrame(FWorldContext& WorldContext)
 {
 	PlaceGameWindowOnDisplay();
@@ -555,7 +587,8 @@ void FDisplayXRDevice::PlaceGameWindowOnDisplay()
 		{
 			return Finish(TEXT("fullscreen window: UE places it from GetHMDMonitorInfo"));
 		}
-		if (FParse::Value(FCommandLine::Get(), TEXT("WinX="), Unused) || FParse::Value(FCommandLine::Get(), TEXT("WinY="), Unused))
+		if (!bSeededGameWindowPosition
+			&& (FParse::Value(FCommandLine::Get(), TEXT("WinX="), Unused) || FParse::Value(FCommandLine::Get(), TEXT("WinY="), Unused)))
 		{
 			return Finish(TEXT("-WinX/-WinY given: the window stays where the command line put it"));
 		}
@@ -576,6 +609,14 @@ void FDisplayXRDevice::PlaceGameWindowOnDisplay()
 		if (P.bHasFullInfo && P.bIsPrimary)
 		{
 			return Finish(TEXT("the panel is the primary monitor: the window already opens there"));
+		}
+		if (bSeededGameWindowPosition && P.bHasFullInfo)
+		{
+			// Created at the panel origin (seeded -WinX/-WinY): no DPI change
+			// to wait for, only the fit and centring of step 2.
+			WindowPlacementStage = 1;
+			WindowPlacementFramesLeft = 1;
+			return;
 		}
 		const FVector2D Pos = Window->GetPositionInScreen();
 		const FVector2D Size = Window->GetSizeInScreen();

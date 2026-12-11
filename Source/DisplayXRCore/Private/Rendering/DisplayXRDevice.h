@@ -89,6 +89,11 @@ public:
 	virtual void OnBeginPlay(FWorldContext& InWorldContext) override;
 	virtual bool OnStartGameFrame(FWorldContext& WorldContext) override;
 
+	/** Module startup, before UE creates the game window: seed -WinX/-WinY
+	 *  with the panel origin so the window is created on the 3D display
+	 *  instead of flashing on the primary monitor first (#93). */
+	static void SeedGameWindowPosition();
+
 	// --- IHeadMountedDisplay ---
 	virtual bool IsHMDConnected() override;
 	virtual bool IsHMDEnabled() const override;
@@ -244,6 +249,8 @@ private:
 	// Step 2 checks a windowed-fullscreen window still covers the panel
 	// (after the DPI change) instead of centring a windowed one.
 	bool bWindowPlacementFillsPanel = false;
+	// SeedGameWindowPosition put -WinX/-WinY on the command line (the game did not).
+	static bool bSeededGameWindowPosition;
 	void PlaceGameWindowOnDisplay();
 
 	// --- 2D UI per eye tile (game path) — see Docs/DisplayXR/UICompositing.md ---

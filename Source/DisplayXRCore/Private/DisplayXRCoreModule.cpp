@@ -260,6 +260,8 @@ void FDisplayXRCoreModule::StartupModule()
 	else
 	{
 		UE_LOG(LogDisplayXRCore, Log, TEXT("DisplayXR: Session initialized"));
+		// Before UE creates the game window (#93).
+		FDisplayXRDevice::SeedGameWindowPosition();
 	}
 
 	// IHandTracker modular feature (XR_EXT_hand_tracking). Registered
