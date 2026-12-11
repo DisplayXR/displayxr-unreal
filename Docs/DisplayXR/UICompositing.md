@@ -108,8 +108,10 @@ runtime support (see Local2D below).
   as a face-locked quad 1 m in front of the camera, 1.2 m wide, floating in front of the
   display. With no stereo layers at all UE would paint the canvas into the window target
   without alpha, so the composite would add it to the scene (text shadows and the console
-  background vanish). The layout size is the viewport size over its DPI scale
-  (`GetIdealDebugCanvasRenderTargetSize`), so the text has the size a 2D game shows. The
+  background vanish). The layout size is the viewport size over the larger of UE's DPI scale
+  and the panel's Windows display scale (`GetIdealDebugCanvasRenderTargetSize`): the process
+  is per-monitor DPI-aware and UE's own scale is 1 in a game by default, so without the
+  panel's scale the text would be a third of its usual size on a 300% panel. The
   cost: `UStereoLayerComponent` quads are not drawn on this path. The choice is made once,
   when the device is created, because the debug canvas can only remove its layer through
   `GetStereoLayers()`.

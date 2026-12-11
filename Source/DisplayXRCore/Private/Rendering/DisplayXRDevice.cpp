@@ -381,17 +381,51 @@ IStereoLayers* FDisplayXRDevice::GetStereoLayers()
 	return FHeadMountedDisplayBase::GetStereoLayers();
 }
 
+#if PLATFORM_WINDOWS
+#include "Windows/AllowWindowsPlatformTypes.h"
+#include <shellscalingapi.h>
+#include "Windows/HideWindowsPlatformTypes.h"
+#pragma comment(lib, "Shcore.lib")
+#endif
+#include "Widgets/SWindow.h"
+
+// The scale Windows applies to UI on the monitor the game window is on
+// (3.0 on a 300% panel).
+static float GetGameWindowMonitorScale()
+{
+#if PLATFORM_WINDOWS
+	if (GEngine && GEngine->GameViewport)
+	{
+		const TSharedPtr<SWindow> Window = GEngine->GameViewport->GetWindow();
+		if (Window.IsValid() && Window->GetNativeWindow().IsValid())
+		{
+			const HWND Hwnd = (HWND)Window->GetNativeWindow()->GetOSWindowHandle();
+			UINT DpiX = 0, DpiY = 0;
+			if (Hwnd && SUCCEEDED(GetDpiForMonitor(MonitorFromWindow(Hwnd, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &DpiX, &DpiY)) && DpiX > 0)
+			{
+				return DpiX / 96.0f;
+			}
+		}
+	}
+#endif
+	return 1.0f;
+}
+
 FIntPoint FDisplayXRDevice::GetIdealDebugCanvasRenderTargetSize() const
 {
 	// UGameViewportClient::Draw lays the debug canvas out in this size whenever
 	// stereo is on, then scales it to the layer texture, which is
 	// viewport-sized. The base 1024x1024 would stretch the text. The layer
-	// canvas runs at DPI scale 1, so divide by the viewport's DPI scale to
-	// draw the text at the size a 2D game shows it.
+	// canvas runs at DPI scale 1, so dividing by a DPI scale sets the text
+	// size. UE's own DPI scale is 1 in a game unless the project turns high
+	// DPI on (bAllowHighDPIInGameMode), and DisplayXRCore makes the process
+	// per-monitor DPI-aware, so Windows no longer enlarges the game either:
+	// on a 300% panel the text would be a third of its usual size. So use the
+	// panel's own UI scale when it is larger.
 	if (bDebugCanvasInUILayer && GEngine && GEngine->GameViewport && GEngine->GameViewport->Viewport)
 	{
 		const FIntPoint Size = GEngine->GameViewport->Viewport->GetSizeXY();
-		const float DPIScale = FMath::Max(GEngine->GameViewport->GetDPIScale(), 0.1f);
+		const float DPIScale = FMath::Max3(GEngine->GameViewport->GetDPIScale(), GetGameWindowMonitorScale(), 0.1f);
 		if (Size.X > 0 && Size.Y > 0)
 		{
 			return FIntPoint(FMath::Max(FMath::RoundToInt(Size.X / DPIScale), 1), FMath::Max(FMath::RoundToInt(Size.Y / DPIScale), 1));
