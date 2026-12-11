@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 - **No crash at exit when `xrGetSystem` fails at start (#98).** The instance is destroyed before the runtime is unloaded, and `Shutdown` no longer calls into an unloaded runtime.
+- **The camera rig follows FOV changes (#100).** `UDisplayXRCamera` read the camera's `FieldOfView` once and kept it; zoom and FOV animation now reach the 3D view.
 
 ## [0.12.1] - 2026-11-23
 
