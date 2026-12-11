@@ -55,7 +55,7 @@ The Unity sibling has a more mature docs tree. Bring Unreal up to parity so user
 - ✅ Quick-start guide → [`QuickStart.md`](./QuickStart.md)
 - ✅ Single-page architecture doc → [`Architecture.md`](./Architecture.md)
 - ✅ First 3 ADRs (Unreal-specific: direct runtime loading, zero-copy atlas, UE-native off-axis projection) → [`adr/`](./adr/)
-- ✅ App-manifest pipeline: every Win64 game build stages `<exe>.displayxr.json` next to the real exe (`DisplayXRCore.Build.cs`, from `Config/DefaultEditor.ini` + `Config/DisplayXR/*.png`); optional `%LOCALAPPDATA%\DisplayXR\apps\` registered manifest via `Scripts/RegisterApp.py` / `PackageApp.py` → [issue #5](https://github.com/DisplayXR/displayxr-unreal/issues/5). Win64 only; Mac parity is open below.
+- ✅ App-manifest pipeline: every Win64 game build stages `<exe>.displayxr.json` next to the real exe (`DisplayXRCore.Build.cs`, from `Config/DefaultEditor.ini` + `Config/DisplayXR/*.png`); `%LOCALAPPDATA%\DisplayXR\apps\<Exe>.displayxr.json` registered manifest (what makes the Shell list a package) via `Scripts/RegisterApp.py`, or `PackageApp.py` when `bRegisterWithDisplayXR` is on → [issue #5](https://github.com/DisplayXR/displayxr-unreal/issues/5). Win64 only; Mac parity is open below.
 
 ### Still open
 

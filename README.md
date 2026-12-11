@@ -73,11 +73,15 @@ For per-project builds, use UAT directly (see `Scripts/PackageApp.py` for a refe
 
 ### App manifest (launcher listing)
 
-DisplayXR workspace controllers such as the DisplayXR Shell list an app through its `.displayxr.json` manifest ([spec](https://github.com/DisplayXR/displayxr-runtime/blob/main/docs/specs/runtime/displayxr-app-manifest.md)). Set it in **Project Settings → Plugins → DisplayXR Manifest**. The values are saved in `Config/DefaultEditor.ini` and the icons are exported to `Config/DisplayXR/`. Commit both.
+DisplayXR workspace controllers such as the DisplayXR Shell list an app through its `.displayxr.json` manifest ([spec](https://github.com/DisplayXR/displayxr-runtime/blob/main/docs/specs/runtime/displayxr-app-manifest.md)). Set it in **Project Settings → Plugins → DisplayXR Manifest**. The values are saved in `Config/DefaultEditor.ini` and the icons are exported to `Config/DisplayXR/` (checked out or marked for add when source control is on in the editor). Commit both.
 
-Every Win64 package (editor Package Project or RunUAT BuildCookRun) then contains `<Project>/Binaries/Win64/<Exe>.displayxr.json` next to the game exe. Point launchers and installers at that exe, not at the launcher exe at the package root.
+Every Win64 package (editor Package Project or RunUAT BuildCookRun) then contains `<Project>/Binaries/Win64/<Exe>.displayxr.json` next to the game exe, with the project name as its `id` (lowercase letters, digits and `-`). Point launchers and installers at that exe, not at the launcher exe at the package root.
 
-The Shell scans only fixed folders. To list a build that lives anywhere else, register it once: `python Scripts/RegisterApp.py <packaged folder>` writes a copy with `exe_path` to `%LOCALAPPDATA%\DisplayXR\apps\`. `Scripts/PackageApp.py` does this automatically when *Register With DisplayXR* is on (off by default).
+That file alone does not get a package listed in the Shell: the Shell reads sidecars only in its own folders, and a package can be anywhere. To list one, register it:
+
+- `python Scripts/RegisterApp.py <packaged folder>` writes `%LOCALAPPDATA%\DisplayXR\apps\<Exe>.displayxr.json` with `exe_path` set, plus its icons. Development and Shipping builds get separate entries. If that file already points at another copy of the exe that still exists, it is left alone unless you add `--force`.
+- `Scripts/PackageApp.py` runs this after packaging when *Register With DisplayXR* is on in the manifest settings (off by default).
+- An installer can write the same file, to `%LOCALAPPDATA%\DisplayXR\apps\` or `%ProgramData%\DisplayXR\apps\`.
 
 ## Documentation
 

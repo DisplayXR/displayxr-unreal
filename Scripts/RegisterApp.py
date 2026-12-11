@@ -9,11 +9,14 @@
 # writes that copy and its icons. Spec: displayxr-runtime
 # docs/specs/runtime/displayxr-app-manifest.md (sections 2.2, 5).
 #
-# The copy is named after the app (<sanitized name>.displayxr.json). If one
-# already registers a different exe that still exists, nothing is written
-# unless --force is given.
+# The copy is named after the exe (<Exe>.displayxr.json, as the spec
+# recommends), so Development and Shipping builds of one project get separate
+# entries. If that file already registers a different exe that still exists,
+# nothing is written unless --force is given. Older registrations of the same
+# build under another file name (the same exe, or the launcher exe at the
+# package root) are removed.
 
-import json, os, re, shutil, sys, time
+import hashlib, json, os, re, sys, time
 
 SIDECAR_SUFFIX = ".displayxr.json"
 
@@ -82,6 +85,43 @@ def copy_icon(src, dst):
             time.sleep(0.12)
 
 
+def registration_key(exe_path):
+    """File name stem of the registered copy: the exe base name. A name that
+    sanitizing changes gets a short hash of the original, so two non-ASCII
+    names of one length stay apart."""
+    base = os.path.splitext(os.path.basename(exe_path))[0]
+    key = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+    if key != base:
+        key += "-" + hashlib.sha1(base.encode("utf-8")).hexdigest()[:8]
+    return key
+
+
+def superseded_registrations(apps_dir, reg_path, exe_path):
+    """Other registrations of this build: the same exe, or the launcher exe at
+    the package root (<Root>/<Project>.exe for <Root>/<Project>/Binaries/Win64/<Exe>.exe)."""
+    exe_dir = os.path.dirname(exe_path)
+    launcher = None
+    if (os.path.basename(exe_dir).lower() == "win64"
+            and os.path.basename(os.path.dirname(exe_dir)).lower() == "binaries"):
+        project_dir = os.path.dirname(os.path.dirname(exe_dir))
+        launcher = os.path.join(os.path.dirname(project_dir), os.path.basename(project_dir) + ".exe")
+    found = []
+    for name in sorted(os.listdir(apps_dir)):
+        path = os.path.join(apps_dir, name)
+        if not name.lower().endswith(SIDECAR_SUFFIX) or same_path(path, reg_path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                other = json.load(f)
+        except (OSError, ValueError):
+            continue
+        other_exe = other.get("exe_path") or ""
+        if other_exe and (same_path(other_exe, exe_path) or
+                          (launcher and same_path(other_exe, launcher))):
+            found.append((path, other))
+    return found
+
+
 def register(path, force=False):
     """Writes the registered manifest for a packaged build. Returns True on success."""
     sidecar_path = resolve_sidecar(path)
@@ -93,16 +133,15 @@ def register(path, force=False):
     # utf-8-sig: tolerate a BOM.
     with open(sidecar_path, "r", encoding="utf-8-sig") as f:
         manifest = json.load(f)
-    name = manifest.get("name") or ""
-    sanitized = re.sub(r"[^A-Za-z0-9._-]", "_", name)
-    if not sanitized:
+    if not manifest.get("name"):
         raise RuntimeError("manifest has no name: " + sidecar_path)
+    key = registration_key(exe_path)
 
     local_appdata = os.environ.get("LOCALAPPDATA")
     if not local_appdata:
         raise RuntimeError("LOCALAPPDATA is not set")
     apps_dir = os.path.join(local_appdata, "DisplayXR", "apps")
-    reg_path = os.path.join(apps_dir, sanitized + SIDECAR_SUFFIX)
+    reg_path = os.path.join(apps_dir, key + SIDECAR_SUFFIX)
 
     if os.path.isfile(reg_path):
         try:
@@ -124,23 +163,38 @@ def register(path, force=False):
     registered = dict(manifest)
     registered["exe_path"] = exe_path
     # Icon paths resolve relative to the manifest, so the icons move with it.
-    for key, dst_name in (("icon", sanitized + ".png"), ("icon_3d", sanitized + "_sbs.png")):
-        rel = manifest.get(key)
-        if not rel or (key == "icon_3d" and "icon" not in registered):
-            registered.pop(key, None)  # spec: icon_3d requires icon
+    for field, dst_name in (("icon", key + ".png"), ("icon_3d", key + "_sbs.png")):
+        rel = manifest.get(field)
+        if not rel or (field == "icon_3d" and "icon" not in registered):
+            registered.pop(field, None)  # spec: icon_3d requires icon
             continue
         src = os.path.join(sidecar_dir, rel)
         if os.path.isfile(src) and copy_icon(src, os.path.join(apps_dir, dst_name)):
-            registered[key] = dst_name
+            registered[field] = dst_name
         else:
-            print("WARN: icon " + src + " not available; registering without " + key)
-            registered.pop(key, None)
+            print("WARN: icon " + src + " not available; registering without " + field)
+            registered.pop(field, None)
     if "icon_3d" not in registered:
         registered.pop("icon_3d_layout", None)
 
     with open(reg_path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(registered, f, indent=2, ensure_ascii=False)
         f.write("\n")
+
+    # The shell keeps one entry per exe, so an older copy could shadow this one.
+    keep = {os.path.normcase(registered.get(k, "")) for k in ("icon", "icon_3d")}
+    for old_path, old in superseded_registrations(apps_dir, reg_path, exe_path):
+        os.remove(old_path)
+        for field in ("icon", "icon_3d"):
+            icon = old.get(field) or ""
+            icon_path = os.path.join(apps_dir, icon)
+            if (icon and os.path.basename(icon) == icon and os.path.normcase(icon) not in keep
+                    and os.path.isfile(icon_path)):
+                try:
+                    os.remove(icon_path)
+                except OSError:
+                    pass
+        print("Removed older registration of this build: " + old_path + " (" + old.get("exe_path", "") + ")")
     print("Registered with DisplayXR: " + reg_path + " -> " + exe_path)
     return True
 

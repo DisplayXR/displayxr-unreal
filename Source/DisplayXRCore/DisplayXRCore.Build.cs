@@ -75,9 +75,12 @@ public class DisplayXRCore : ModuleRules
 	//    process that opens the OpenXR session. The bootstrap exe at the stage
 	//    root gets no manifest; launchers should start the real exe.
 	//  - Those inputs are makefile dependencies, so a settings change re-runs
-	//    this on the next build.
-	// Registered mode needs the final install path, so it stays an opt-in step
-	// after packaging (Scripts/RegisterApp.py, Scripts/PackageApp.py).
+	//    this on the next build. A PNG the editor exports later is caught through
+	//    Intermediate/DisplayXR/icons.stamp, which the editor touches on export.
+	// The Shell reads sidecars only in its own folders, so a package is listed
+	// once it is registered. Registered mode needs the final install path, so it
+	// stays an opt-in step after packaging (Scripts/RegisterApp.py,
+	// Scripts/PackageApp.py) or an installer's job.
 	// -------------------------------------------------------------------------
 
 	private const string ManifestSection = "/Script/DisplayXREditor.DisplayXRManifestSettings";
@@ -112,8 +115,16 @@ public class DisplayXRCore : ModuleRules
 				Ini.TryGetValue(ManifestSection, Key, out string Value) ? UnescapeIniValue(Value).Trim() : "";
 
 			// Icons: the editor exports the Icon / Icon3D textures here (tracked).
-			// A set icon whose PNG is missing stays a makefile dependency, so the
-			// next build after the export picks it up.
+			// Only existing PNGs are makefile dependencies: UBT reads a missing one
+			// as deleted and redoes this pass on every build. An export that adds
+			// a PNG later touches the stamp instead, which therefore must exist.
+			FileReference IconStamp = FileReference.Combine(ProjectDir, "Intermediate", "DisplayXR", "icons.stamp");
+			if (!FileReference.Exists(IconStamp))
+			{
+				WriteIfChanged(IconStamp, "");
+			}
+			ExternalDependencies.Add(IconStamp.FullName);
+
 			DirectoryReference IconDir = DirectoryReference.Combine(ProjectDir, "Config", "DisplayXR");
 			FileReference IconPng = FileReference.Combine(IconDir, "Icon.png");
 			FileReference Icon3DPng = FileReference.Combine(IconDir, "Icon3D.png");
@@ -181,14 +192,13 @@ public class DisplayXRCore : ModuleRules
 		{
 			return false;
 		}
-		// Tracked either way: a deleted PNG, or one exported later, re-runs this.
-		ExternalDependencies.Add(Png.FullName);
 		if (!FileReference.Exists(Png))
 		{
 			Logger.LogWarning("DisplayXR: the manifest {Key} is set but {Png} does not exist; packaging without it. " +
 				"Open the editor (Project Settings > Plugins > DisplayXR Manifest > Export Icons Now) and commit the PNG.", Key, Png);
 			return false;
 		}
+		ExternalDependencies.Add(Png.FullName);
 		return true;
 	}
 
@@ -226,8 +236,15 @@ public class DisplayXRCore : ModuleRules
 		{
 			new KeyValuePair<string, object>("schema_version", 1),
 			new KeyValuePair<string, object>("name", Name),
-			new KeyValuePair<string, object>("type", "3d"),
 		};
+		// Spec §3.4: a stable machine id. The project name does not change when
+		// the display name does.
+		string Id = MakeAppId(ProjectName);
+		if (Id.Length > 0)
+		{
+			Fields.Add(new KeyValuePair<string, object>("id", Id));
+		}
+		Fields.Add(new KeyValuePair<string, object>("type", "3d"));
 		if (Category.Length > 0 && Category != "app")
 		{
 			Fields.Add(new KeyValuePair<string, object>("category", Category));
@@ -262,6 +279,30 @@ public class DisplayXRCore : ModuleRules
 			Json.Append(Idx + 1 < Fields.Count ? ",\n" : "\n");
 		}
 		return Json.Append("}\n").ToString();
+	}
+
+	// ^[a-z0-9][a-z0-9-]{0,31}$ (spec §3.4); empty when the name has no ASCII
+	// letters or digits.
+	private static string MakeAppId(string ProjectName)
+	{
+		StringBuilder Id = new StringBuilder();
+		foreach (char C in ProjectName.ToLowerInvariant())
+		{
+			if ((C >= 'a' && C <= 'z') || (C >= '0' && C <= '9'))
+			{
+				Id.Append(C);
+			}
+			else if (Id.Length > 0 && Id[Id.Length - 1] != '-')
+			{
+				Id.Append('-');
+			}
+		}
+		string Result = Id.ToString();
+		if (Result.Length > 32)
+		{
+			Result = Result.Substring(0, 32);
+		}
+		return Result.TrimEnd('-');
 	}
 
 	private static string JsonString(string Value)

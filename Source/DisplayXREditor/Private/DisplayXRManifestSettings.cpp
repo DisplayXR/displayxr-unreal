@@ -7,8 +7,11 @@
 #include "ImageUtils.h"
 #include "Internationalization/Text.h"
 #include "Misc/FileHelper.h"
+#include "Misc/DateTime.h"
 #include "Misc/Paths.h"
+#include "SourceControlHelpers.h"
 #include "UObject/SoftObjectPtr.h"
+#include "Framework/Application/SlateApplication.h"
 #include "Widgets/Notifications/SNotificationList.h"
 #include "Framework/Notifications/NotificationManager.h"
 
@@ -32,53 +35,105 @@ namespace DisplayXRManifest
 		return true;
 	}
 
+	enum class ESyncResult
+	{
+		Unchanged,
+		Changed,
+		Failed,
+	};
+
 	// Brings one exported icon PNG in step with its setting. The PNG is a
-	// tracked build input, so it is only rewritten when its bytes change.
-	static void SyncIconPng(const TSoftObjectPtr<UTexture2D>& Setting, const FString& PngPath, bool bRemoveUnset)
+	// tracked build input: it is only rewritten when its bytes change, and
+	// under revision control (e.g. Perforce, where a submitted file is
+	// read-only) it is checked out or marked for add / delete.
+	static ESyncResult SyncIconPng(const TSoftObjectPtr<UTexture2D>& Setting, const FString& PngPath, bool bRemoveUnset, FText& OutError)
 	{
 		IFileManager& FileManager = IFileManager::Get();
+		const bool bSourceControl = USourceControlHelpers::IsEnabled();
+		const bool bExists = FileManager.FileExists(*PngPath);
+
 		if (Setting.IsNull())
 		{
-			if (bRemoveUnset && FileManager.FileExists(*PngPath))
+			if (!bRemoveUnset || !bExists)
 			{
-				if (FileManager.Delete(*PngPath, /*RequireExists=*/false, /*EvenReadOnly=*/false, /*Quiet=*/true))
-				{
-					UE_LOG(LogDisplayXRManifest, Log, TEXT("Removed %s (icon cleared)."), *PngPath);
-				}
-				else
-				{
-					UE_LOG(LogDisplayXRManifest, Warning, TEXT("Could not remove %s (icon cleared). Is it read-only or checked in?"), *PngPath);
-				}
+				return ESyncResult::Unchanged;
 			}
-			return;
+			// MarkFileForDelete also deletes the local file.
+			const bool bDeleted = bSourceControl
+				? USourceControlHelpers::MarkFileForDelete(PngPath, /*bSilent=*/true)
+				: FileManager.Delete(*PngPath, /*RequireExists=*/false, /*EvenReadOnly=*/false, /*Quiet=*/true);
+			if (!bDeleted || FileManager.FileExists(*PngPath))
+			{
+				OutError = FText::Format(NSLOCTEXT("DisplayXR", "IconRemoveFailed",
+					"DisplayXR Manifest: could not remove {0} after the icon was cleared. Remove it by hand (is it read-only or locked by revision control?)."),
+					FText::FromString(PngPath));
+				return ESyncResult::Failed;
+			}
+			UE_LOG(LogDisplayXRManifest, Log, TEXT("Removed %s (icon cleared)."), *PngPath);
+			return ESyncResult::Changed;
 		}
 
 		UTexture2D* Texture = Setting.LoadSynchronous();
-		if (!Texture)
-		{
-			UE_LOG(LogDisplayXRManifest, Warning, TEXT("Could not load icon texture '%s'; %s not updated."), *Setting.ToString(), *PngPath);
-			return;
-		}
-
 		TArray64<uint8> Png;
-		if (!EncodeTextureToPng(Texture, Png))
+		if (!Texture || !EncodeTextureToPng(Texture, Png))
 		{
-			return;
+			OutError = FText::Format(NSLOCTEXT("DisplayXR", "IconEncodeFailed",
+				"DisplayXR Manifest: could not export icon texture '{0}' to {1}."),
+				FText::FromString(Setting.ToString()), FText::FromString(PngPath));
+			return ESyncResult::Failed;
 		}
 
 		TArray64<uint8> Existing;
-		if (FileManager.FileExists(*PngPath) && FFileHelper::LoadFileToArray(Existing, *PngPath, FILEREAD_Silent) && Existing == Png)
+		if (bExists && FFileHelper::LoadFileToArray(Existing, *PngPath, FILEREAD_Silent) && Existing == Png)
 		{
-			return;
+			return ESyncResult::Unchanged;
 		}
 
+		// A submitted file must be checked out before writing; a new one can
+		// only be marked for add once it exists. A file the provider will not
+		// take (e.g. ignored) is still written when it is writable.
+		bool bTracked = true;
+		if (bSourceControl && bExists)
+		{
+			bTracked = USourceControlHelpers::CheckOutOrAddFile(PngPath, /*bSilent=*/true);
+			if (!bTracked && FileManager.IsReadOnly(*PngPath))
+			{
+				OutError = FText::Format(NSLOCTEXT("DisplayXR", "IconCheckoutFailed",
+					"DisplayXR Manifest: could not check out {0}, so the icon was not updated. Check it out and press Export Icons Now."),
+					FText::FromString(PngPath));
+				return ESyncResult::Failed;
+			}
+		}
 		FileManager.MakeDirectory(*FPaths::GetPath(PngPath), /*Tree=*/true);
 		if (!FFileHelper::SaveArrayToFile(Png, *PngPath))
 		{
-			UE_LOG(LogDisplayXRManifest, Warning, TEXT("Could not write %s. Is it read-only or checked in?"), *PngPath);
-			return;
+			OutError = FText::Format(NSLOCTEXT("DisplayXR", "IconWriteFailed",
+				"DisplayXR Manifest: could not write {0}. Is it read-only?"),
+				FText::FromString(PngPath));
+			return ESyncResult::Failed;
+		}
+		if (bSourceControl && !bExists)
+		{
+			bTracked = USourceControlHelpers::CheckOutOrAddFile(PngPath, /*bSilent=*/true);
+		}
+		if (!bTracked)
+		{
+			UE_LOG(LogDisplayXRManifest, Warning, TEXT("Exported %s but could not check it out or mark it for add; add it to revision control by hand."), *PngPath);
 		}
 		UE_LOG(LogDisplayXRManifest, Log, TEXT("Exported icon to %s. Commit it with Config/DefaultEditor.ini: game builds package it."), *PngPath);
+		return ESyncResult::Changed;
+	}
+
+	// DisplayXRCore.Build.cs tracks this file so that the next game build sees
+	// an icon PNG that did not exist when its makefile was made.
+	static void TouchIconStamp()
+	{
+		const FString Stamp = FPaths::ProjectIntermediateDir() / TEXT("DisplayXR") / TEXT("icons.stamp");
+		IFileManager::Get().MakeDirectory(*FPaths::GetPath(Stamp), /*Tree=*/true);
+		if (!FFileHelper::SaveStringToFile(FDateTime::UtcNow().ToIso8601(), *Stamp))
+		{
+			UE_LOG(LogDisplayXRManifest, Warning, TEXT("Could not write %s; the next game build may miss the new icon until it is rebuilt."), *Stamp);
+		}
 	}
 
 	static void ShowToast(const FText& Message, bool bWarning)
@@ -147,9 +202,35 @@ void UDisplayXRManifestSettings::ExportIconsNow()
 
 void UDisplayXRManifestSettings::ExportIcons(bool bRemoveUnset) const
 {
+	using namespace DisplayXRManifest;
+
 	const FString Dir = GetIconExportDir();
-	DisplayXRManifest::SyncIconPng(Icon, Dir / TEXT("Icon.png"), bRemoveUnset);
-	DisplayXRManifest::SyncIconPng(Icon3D, Dir / TEXT("Icon3D.png"), bRemoveUnset);
+	bool bChanged = false;
+	auto Sync = [&](const TSoftObjectPtr<UTexture2D>& Setting, const TCHAR* FileName)
+	{
+		FText Error;
+		switch (SyncIconPng(Setting, Dir / FileName, bRemoveUnset, Error))
+		{
+		case ESyncResult::Changed:
+			bChanged = true;
+			break;
+		case ESyncResult::Failed:
+			UE_LOG(LogDisplayXRManifest, Warning, TEXT("%s"), *Error.ToString());
+			if (FSlateApplication::IsInitialized())
+			{
+				ShowToast(Error, /*bWarning=*/true);
+			}
+			break;
+		case ESyncResult::Unchanged:
+			break;
+		}
+	};
+	Sync(Icon, TEXT("Icon.png"));
+	Sync(Icon3D, TEXT("Icon3D.png"));
+	if (bChanged)
+	{
+		TouchIconStamp();
+	}
 }
 
 #if WITH_EDITOR

@@ -77,8 +77,9 @@ public:
 	 * When ON, Scripts/PackageApp.py also registers the packaged build in
 	 * %LOCALAPPDATA%\DisplayXR\apps\ so DisplayXR-compatible workspace controllers
 	 * (including the DisplayXR Shell) list it wherever it lives. Every package
-	 * carries the manifest next to its exe either way; to register any other
-	 * package (e.g. one made with Package Project), run Scripts/RegisterApp.py.
+	 * carries the manifest next to its exe either way, but that alone does not
+	 * get it listed. To register a package made another way (e.g. Package
+	 * Project), run Scripts/RegisterApp.py on it.
 	 */
 	UPROPERTY(EditAnywhere, Config, Category = "DisplayXR Manifest")
 	bool bRegisterWithDisplayXR = false;
@@ -89,7 +90,10 @@ public:
 
 	/**
 	 * Writes Config/DisplayXR/Icon.png and Icon3D.png from the icon textures when
-	 * their content changed. bRemoveUnset deletes the PNG of an icon that is not set.
+	 * their content changed (checked out / marked for add under revision control),
+	 * and touches Intermediate/DisplayXR/icons.stamp so the next game build sees
+	 * them. bRemoveUnset deletes the PNG of an icon that is not set. Failures are
+	 * logged and shown as a toast; nothing is reported when nothing changed.
 	 */
 	void ExportIcons(bool bRemoveUnset) const;
 
