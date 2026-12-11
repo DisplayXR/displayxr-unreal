@@ -100,6 +100,14 @@ runtime support (see Local2D below).
   layer. That tile-sized drawing is then scaled by `tile / window` into each eye like the
   rest of the layer, so canvas HUD content lands undersized in the top-left of each tile.
   Use UMG/Slate for UI meant for the stereo display; canvas HUDs are a 2D-only affordance.
+- **Debug canvas and stereo layers.** On this path the device reports no `IStereoLayers`
+  (`FDisplayXRDevice::GetStereoLayers`). UE then paints the debug canvas
+  (`AddOnScreenDebugMessage`, `stat` text, the console) into the window, laid out at the
+  viewport size (`GetIdealDebugCanvasRenderTargetSize`), and it reaches every tile with the
+  rest of the UI. UE's default layers would show it as a face-locked quad 1 m in front of
+  the camera, 1.2 m wide, floating in front of the display. The cost: `UStereoLayerComponent`
+  quads are not drawn on this path. The choice is made once, when the device is created,
+  because the debug canvas can only remove its layer through `GetStereoLayers()`.
 - **Scene captures.** `SceneCapture2D` / reflection-capture families skip the hand-off
   entirely (`PostRenderViewFamily_RenderThread` returns early), so their targets are never
   cleared or copied into the swapchain.

@@ -181,6 +181,12 @@ public:
 	FDisplayXRCompositor* Owner;
 };
 
+bool FDisplayXRCompositor::WantsArrayCopyPath()
+{
+	return FPlatformMisc::GetEnvironmentVariable(TEXT("XRT_FORCE_MODE")).Equals(TEXT("ipc"), ESearchCase::IgnoreCase)
+		|| !FPlatformMisc::GetEnvironmentVariable(TEXT("DISPLAYXR_WORKSPACE_SESSION")).IsEmpty();
+}
+
 void FDisplayXRCompositor::ComputeTileDims(int32& OutTW, int32& OutTH) const
 {
 	FDisplayXRViewConfig VC = Session->GetViewConfig();
@@ -539,10 +545,8 @@ bool FDisplayXRCompositor::Initialize(void* InParentHWND, void* InD3DDevice, voi
 	// IPC vs in-process: over IPC the single-tiled shared texture is non-coherent
 	// cross-process from UE's process, so we take the arraySize=2 copy path.
 	{
-		const FString ForceMode = FPlatformMisc::GetEnvironmentVariable(TEXT("XRT_FORCE_MODE"));
-		const FString Workspace = FPlatformMisc::GetEnvironmentVariable(TEXT("DISPLAYXR_WORKSPACE_SESSION"));
-		bWorkspaceSession = !Workspace.IsEmpty();
-		bUseCopyPath = ForceMode.Equals(TEXT("ipc"), ESearchCase::IgnoreCase) || bWorkspaceSession;
+		bWorkspaceSession = !FPlatformMisc::GetEnvironmentVariable(TEXT("DISPLAYXR_WORKSPACE_SESSION")).IsEmpty();
+		bUseCopyPath = WantsArrayCopyPath();
 		UE_LOG(LogDisplayXRCompositor, Log, TEXT("Compositor: swapchain path = %s"),
 			bUseCopyPath ? TEXT("IPC array copy (arraySize=2 slice/eye)") : TEXT("in-process single-tiled zero-copy"));
 	}

@@ -9,6 +9,7 @@
 #include "Misc/App.h"          // FApp::GetInstanceId (GetHandTrackingState)
 #include "StereoRenderUtils.h"
 #include "Widgets/SViewport.h"
+#include "Engine/GameViewportClient.h"  // GetIdealDebugCanvasRenderTargetSize
 #include "UnrealEngine.h"
 #include "DynamicRHI.h"
 #include "SceneInterface.h"   // FSceneInterface::GetWorld (rig manager push)
@@ -321,8 +322,15 @@ FDisplayXRDevice::FDisplayXRDevice(const FAutoRegister& AutoRegister, FDisplayXR
 	, Session(InSession)
 {
 	bUIPerEyeTiles = CVarDisplayXRUIPerEyeTiles.GetValueOnGameThread() != 0;
-	UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] DisplayXR Device: Created (UI per eye tile: %s)"),
-		WorldCtxTag(), bUIPerEyeTiles ? TEXT("on") : TEXT("off"));
+	// Same conditions as UsesUIPerEyeTiles(), minus the compositor, which does
+	// not exist yet. Must not change later: see GetStereoLayers(). The editor
+	// keeps UE's default (its preview has its own hand-off).
+	bDebugCanvasInUILayer = bUIPerEyeTiles
+		&& !GIsEditor
+		&& !FDisplayXRPlatform::bRequestSharedTextureBinding
+		&& !FDisplayXRCompositor::WantsArrayCopyPath();
+	UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] DisplayXR Device: Created (UI per eye tile: %s, debug text in the UI layer: %s)"),
+		WorldCtxTag(), bUIPerEyeTiles ? TEXT("on") : TEXT("off"), bDebugCanvasInUILayer ? TEXT("yes") : TEXT("no"));
 
 	bInstancedStereoCompiledIn = ApplyInstancedStereoWorkarounds(InSession);
 }
@@ -336,6 +344,47 @@ bool FDisplayXRDevice::UsesUIPerEyeTiles() const
 		&& !FDisplayXRPlatform::bRequestSharedTextureBinding
 		&& Compositor.IsValid()
 		&& !Compositor->UsesArrayCopyPath();
+}
+
+IStereoLayers* FDisplayXRDevice::GetStereoLayers()
+{
+	// UE draws the debug canvas (AddOnScreenDebugMessage, stat text, the
+	// console) through the device's stereo layers whenever it has any
+	// (FDebugCanvasDrawer::InitDebugCanvas). FHeadMountedDisplayBase supplies
+	// FDefaultStereoLayers, which renders that canvas as a face-locked quad
+	// 1 m in front of the camera and 1.2 m wide (GetDebugCanvasLayerDesc):
+	// right for a headset, but on a 3D display it floats in front of the
+	// screen, far too large. With no stereo layers UE paints the canvas into
+	// the window like any 2D game, and the per-eye UI path composites it into
+	// every tile at the screen plane, the same as UMG.
+	//
+	// The answer must not change while the game runs: the canvas only
+	// destroys its layer through GetStereoLayers(), so switching to nullptr
+	// would strand a layer. Hence the flag is latched at construction.
+	//
+	// UStereoLayerComponent quads are not drawn in this mode.
+	if (bDebugCanvasInUILayer)
+	{
+		return nullptr;
+	}
+	return FHeadMountedDisplayBase::GetStereoLayers();
+}
+
+FIntPoint FDisplayXRDevice::GetIdealDebugCanvasRenderTargetSize() const
+{
+	// UGameViewportClient::Draw lays the debug canvas out in this size whenever
+	// stereo is on, then scales it to the target it paints into. The base
+	// 1024x1024 suits a layer texture; painted into the window it would
+	// stretch the text, so use the game viewport's own size.
+	if (bDebugCanvasInUILayer && GEngine && GEngine->GameViewport && GEngine->GameViewport->Viewport)
+	{
+		const FIntPoint Size = GEngine->GameViewport->Viewport->GetSizeXY();
+		if (Size.X > 0 && Size.Y > 0)
+		{
+			return Size;
+		}
+	}
+	return FHeadMountedDisplayBase::GetIdealDebugCanvasRenderTargetSize();
 }
 
 FDisplayXRDevice::~FDisplayXRDevice()
