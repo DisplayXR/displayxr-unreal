@@ -166,6 +166,12 @@ void FDisplayXRSession::DestroySession()
 		Session = XR_NULL_HANDLE;
 	}
 	SessionState.Store(XR_SESSION_STATE_UNKNOWN);
+
+	// Per-session state: the next session reports its own mode list at begin.
+	{
+		FScopeLock Lock(&RenderingModeLock);
+		RenderingModes.Reset();
+	}
 }
 
 void FDisplayXRSession::Shutdown()
@@ -1629,40 +1635,18 @@ bool FDisplayXRSession::CreateSessionWithGraphics(void* D3DDevice, void* Command
 		// Destroy existing bare session to replace with graphics-bound session
 		UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: Destroying existing session to create one with graphics binding"));
 
-		// xrEndSession only from STOPPING (it used to be called from any
-		// running state, where the runtime rejects it with
-		// XR_ERROR_SESSION_NOT_STOPPING).
-		EndRunningSessionBeforeDestroy();
+		// Same teardown as after a loss: children first, end a running session
+		// (only from STOPPING), destroy, reset the per-session state.
+		DestroySession();
+	}
 
-		// Hand trackers and action spaces are children of the session being torn down.
-		DestroyHandTrackers();
-		Controllers->OnSessionDestroying();
-
-		if (ViewSpace != XR_NULL_HANDLE)
-		{
-			PFN_xrDestroySpace xrDestroySpaceFunc = nullptr;
-			xrGetInstanceProcAddrFunc(Instance, "xrDestroySpace",
-				(PFN_xrVoidFunction*)&xrDestroySpaceFunc);
-			if (xrDestroySpaceFunc)
-			{
-				xrDestroySpaceFunc(ViewSpace);
-			}
-			ViewSpace = XR_NULL_HANDLE;
-		}
-
-		PFN_xrDestroySession xrDestroySessionFunc = nullptr;
-		xrGetInstanceProcAddrFunc(Instance, "xrDestroySession",
-			(PFN_xrVoidFunction*)&xrDestroySessionFunc);
-		if (xrDestroySessionFunc)
-		{
-			xrDestroySessionFunc(Session);
-		}
-		Session = XR_NULL_HANDLE;
-		SessionState.Store(XR_SESSION_STATE_UNKNOWN);
-		{
-			FScopeLock Lock(&RenderingModeLock);
-			RenderingModes.Reset();
-		}
+	// The instance is not re-created after a loss: every call on it fails, so
+	// say why instead of a bare xrCreateSession error.
+	if (bInstanceLost.Load())
+	{
+		UE_LOG(LogDisplayXRSession, Warning,
+			TEXT("DisplayXR Session: the runtime instance was lost earlier in this run (did the DisplayXR service stop?): no 3D until the app is restarted"));
+		return false;
 	}
 
 	if (Instance == XR_NULL_HANDLE || !xrGetInstanceProcAddrFunc)
@@ -2088,7 +2072,7 @@ void FDisplayXRSession::PumpEvents()
 		else if (EventData.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING)
 		{
 			// The instance is going away, and the session with it.
-			MarkSessionLost(TEXT("instance loss pending"));
+			MarkSessionLost(TEXT("instance loss pending"), /*bInstance=*/true);
 		}
 		EventData = {XR_TYPE_EVENT_DATA_BUFFER};
 	}
@@ -2097,7 +2081,7 @@ void FDisplayXRSession::PumpEvents()
 	// call, this one included, returns XR_ERROR_INSTANCE_LOST.
 	if (PollResult == XR_ERROR_INSTANCE_LOST)
 	{
-		MarkSessionLost(TEXT("xrPollEvent: XR_ERROR_INSTANCE_LOST"));
+		MarkSessionLost(TEXT("xrPollEvent: XR_ERROR_INSTANCE_LOST"), /*bInstance=*/true);
 	}
 }
 
@@ -2115,8 +2099,12 @@ void FDisplayXRSession::OnRestartWarmFrame()
 	}
 }
 
-void FDisplayXRSession::MarkSessionLost(const TCHAR* Why)
+void FDisplayXRSession::MarkSessionLost(const TCHAR* Why, bool bInstance)
 {
+	if (bInstance)
+	{
+		bInstanceLost.Store(true);
+	}
 	bSessionRunning.Store(false);
 	bRestartWarming = false;
 	if (!bSessionLost.Exchange(true))

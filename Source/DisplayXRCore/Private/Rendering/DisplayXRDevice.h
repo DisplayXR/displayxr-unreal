@@ -179,9 +179,9 @@ private:
 	void ComputeMonoView(bool bUnionFovValid, const XrFovf& UnionFov);
 
 	/**
-	 * 3D cannot run: the compositor failed to start (bCompositorStartFailed), or
-	 * the runtime lost the session or the instance (FDisplayXRSession::
-	 * IsSessionLost). Stereo is then reported off and the separate render
+	 * 3D cannot run (bStereoUnavailable): the compositor failed to start, or
+	 * the runtime lost the session or the instance and UpdateViewport tore the
+	 * compositor down. Stereo is then reported off and the separate render
 	 * target dropped, so UE renders one normal 2D view into its own window.
 	 */
 	bool IsStereoUnavailable() const;
@@ -235,12 +235,16 @@ private:
 	// clears it. Never set in game mode (no session-end notification there).
 	bool bWndProcHookSuppressed = false;
 
-	// Set when a deferred compositor creation was attempted and produced no
+	// Set when 3D cannot run: a deferred compositor creation produced no
 	// compositor (Initialize failed: UE not on D3D12, the runtime refused the
-	// device, the session did not start; or no device/window to bind). Turns
-	// stereo off (IsStereoUnavailable). RearmCompositorCreation() clears it.
-	// Game thread writes; read from any thread like IsStereoEnabled().
-	bool bCompositorStartFailed = false;
+	// device, the session did not start; or no device/window to bind), or the
+	// compositor was torn down after a session loss. Turns stereo off
+	// (IsStereoUnavailable). Only UpdateViewport sets it, on the game thread
+	// before the frame's draw, so stereo never flips in the middle of a frame
+	// (the compositor thread flags a loss at any time; see
+	// FDisplayXRSession::IsSessionLost). RearmCompositorCreation() clears it.
+	// Read from any thread like IsStereoEnabled().
+	TAtomic<bool> bStereoUnavailable{false};
 
 	// Host game window HWND, re-cached each UpdateViewport. Used per-frame in
 	// ComputeViews to compute window-relative Kooima inputs (eye offset + screen

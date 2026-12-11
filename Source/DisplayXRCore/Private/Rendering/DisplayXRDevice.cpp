@@ -497,7 +497,7 @@ bool FDisplayXRDevice::GetHMDDistortionEnabled(EShadingPath ShadingPath) const
 
 bool FDisplayXRDevice::IsStereoUnavailable() const
 {
-	return bCompositorStartFailed || (Session && Session->IsSessionLost());
+	return bStereoUnavailable.Load();
 }
 
 bool FDisplayXRDevice::IsStereoEnabled() const
@@ -1027,7 +1027,7 @@ void FDisplayXRDevice::UpdateViewport(bool bUseSeparateRenderTarget, const FView
 		// presents.
 		if (!Compositor)
 		{
-			bCompositorStartFailed = true;
+			bStereoUnavailable.Store(true);
 			UE_LOG(LogDisplayXRDevice, Warning, TEXT("[%s] DisplayXR Device: 3D could not start — rendering 2D"), WorldCtxTag());
 		}
 	}
@@ -1121,11 +1121,19 @@ void FDisplayXRDevice::ShutdownCompositorAfterSessionLoss()
 
 	// Same bookkeeping as ShutdownCompositorForSessionEnd. Creation stays
 	// latched (bCompositorCreationAttempted), so no new compositor is built for
-	// this run; IsStereoUnavailable now keeps stereo and the separate render
-	// target off.
+	// this run; IsStereoUnavailable keeps stereo and the separate render target
+	// off from this frame on.
 	bSwapchainRTReallocPending = true;
 	CachedWindowW = 0;
 	CachedWindowH = 0;
+	bStereoUnavailable.Store(true);
+
+	if (Session->IsInstanceLost())
+	{
+		UE_LOG(LogDisplayXRDevice, Warning,
+			TEXT("[%s] The runtime instance was lost (did the DisplayXR service stop?): 3D stays off until the app is restarted"),
+			WorldCtxTag());
+	}
 
 	// Under the shell the module's window hider keeps UE's own window clipped
 	// to nothing for the whole run, so a 2D fallback would never be seen: exit
@@ -1146,7 +1154,7 @@ void FDisplayXRDevice::RearmCompositorCreation()
 	// one when the pointer is null, so this cannot double-create.
 	bCompositorCreationAttempted = false;
 	// The new attempt decides again whether 3D can start.
-	bCompositorStartFailed = false;
+	bStereoUnavailable.Store(false);
 	// The next UpdateViewport re-installs the move/resize subclass on the new
 	// session's window.
 	bWndProcHookSuppressed = false;

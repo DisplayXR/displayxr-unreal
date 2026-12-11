@@ -226,9 +226,18 @@ public:
 	 */
 	bool IsSessionLost() const { return bSessionLost.Load(); }
 
+	/**
+	 * True once the loss was of the instance (XrEventDataInstanceLossPending,
+	 * or XR_ERROR_INSTANCE_LOST: over IPC, the service stopped). The instance is
+	 * not re-created, so no later session can start in this process. Never
+	 * cleared. Any thread.
+	 */
+	bool IsInstanceLost() const { return bInstanceLost.Load(); }
+
 	/** Compositor thread: flag the loss (see IsSessionLost) and park the frame
-	 *  loop. Why names the source, for the log. Idempotent. */
-	void MarkSessionLost(const TCHAR* Why);
+	 *  loop. Why names the source, for the log; bInstance marks an instance
+	 *  loss (see IsInstanceLost). Idempotent. */
+	void MarkSessionLost(const TCHAR* Why, bool bInstance = false);
 
 	/**
 	 * Destroy the session and its children (hand trackers, action spaces, view
@@ -480,6 +489,8 @@ private:
 	// Written by the compositor thread (MarkSessionLost) and by
 	// CreateSessionWithGraphics; read by the game thread (the device).
 	TAtomic<bool> bSessionLost{false};
+	// Set with bSessionLost when the instance went too (IsInstanceLost).
+	TAtomic<bool> bInstanceLost{false};
 	// XR_DXR_view_rig availability, probed before xrCreateInstance.
 	bool bHasViewRig = false;
 	// Its advertised extensionVersion (0 = absent). Gates ONLY the rig-scoped

@@ -280,7 +280,8 @@ void FDisplayXRCompositor::CompositorLoop()
 				}
 				if (IsLossResult(WarmResult))
 				{
-					Session->MarkSessionLost(*FString::Printf(TEXT("warm-up frame: %d"), (int)WarmResult));
+					Session->MarkSessionLost(*FString::Printf(TEXT("warm-up frame: %d"), (int)WarmResult),
+						WarmResult == XR_ERROR_INSTANCE_LOST);
 				}
 				else
 				{
@@ -338,7 +339,7 @@ void FDisplayXRCompositor::CompositorLoop()
 		XrResult r = xrWaitFrameFunc(XrSess, &WI, &FS);
 		// Lost: park (next iteration) so the game thread stops waiting for a
 		// frame that never begins — it used to block 500 ms per frame here.
-		if (IsLossResult(r)) { Session->MarkSessionLost(*FString::Printf(TEXT("xrWaitFrame: %d"), (int)r)); continue; }
+		if (IsLossResult(r)) { Session->MarkSessionLost(*FString::Printf(TEXT("xrWaitFrame: %d"), (int)r), r == XR_ERROR_INSTANCE_LOST); continue; }
 		if (!XR_SUCCEEDED(r)) { FPlatformProcess::Sleep(0.016f); continue; }
 
 		// Share predicted display time with game thread for xrLocateViews.
@@ -349,7 +350,7 @@ void FDisplayXRCompositor::CompositorLoop()
 		// xrBeginFrame
 		XrFrameBeginInfo BI = {XR_TYPE_FRAME_BEGIN_INFO};
 		r = xrBeginFrameFunc(XrSess, &BI);
-		if (IsLossResult(r)) { Session->MarkSessionLost(*FString::Printf(TEXT("xrBeginFrame: %d"), (int)r)); continue; }
+		if (IsLossResult(r)) { Session->MarkSessionLost(*FString::Printf(TEXT("xrBeginFrame: %d"), (int)r), r == XR_ERROR_INSTANCE_LOST); continue; }
 		if (!XR_SUCCEEDED(r)) continue;
 
 		LastPredictedDisplayTime.Store((int64)FS.predictedDisplayTime);

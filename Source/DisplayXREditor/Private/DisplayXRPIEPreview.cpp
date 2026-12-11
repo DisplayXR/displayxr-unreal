@@ -199,6 +199,7 @@ bool FDisplayXRPIEPreview::TryStart(TSharedRef<SViewport> ViewportWidget)
 				});
 			UE_LOG(LogDisplayXRPIEPreview, Log, TEXT("Woven texture published to the presenter (%ux%u)"),
 				Woven->GetSizeX(), Woven->GetSizeY());
+			bWovenPublished = true;
 			WovenPollTicker.Reset();
 			return false;
 		}));
@@ -222,6 +223,22 @@ bool FDisplayXRPIEPreview::TickUpdate(float /*DeltaTime*/)
 	if (!ProxyHWND)
 	{
 		return false;
+	}
+
+	// The session was lost mid-play: the device tore the compositor down and
+	// UE now renders 2D into the viewport. Stop blitting the last woven frame
+	// over it; the next play session starts the preview afresh.
+	if (bWovenPublished && !FDisplayXRCoreModule::HasCompositor_GameThread())
+	{
+		bWovenPublished = false;
+		FDisplayXRPIEPreview* Self = this;
+		ENQUEUE_RENDER_COMMAND(ClearDisplayXRWovenTexture)(
+			[Self](FRHICommandListImmediate&)
+			{
+				Self->WovenTexture_RT.SafeRelease();
+			});
+		UE_LOG(LogDisplayXRPIEPreview, Log,
+			TEXT("Compositor gone (session lost): the preview no longer covers the viewport"));
 	}
 
 	TSharedPtr<SViewport> Widget = ViewportWidgetWeak.Pin();
@@ -377,6 +394,7 @@ void FDisplayXRPIEPreview::Stop(bool bClearModeFlag)
 			});
 		FlushRenderingCommands();
 	}
+	bWovenPublished = false;
 	TargetWindowPtr = nullptr;
 
 	if (ProxyHWND)

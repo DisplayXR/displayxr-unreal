@@ -122,6 +122,10 @@ private:
 	 *  thread (Stop clears it and flushes before the compositor releases the
 	 *  underlying texture). */
 	FTextureRHIRef WovenTexture_RT;
+
+	/** Game thread: the woven texture was handed to the render thread and not
+	 *  taken back yet (Stop, or the compositor going away after a loss). */
+	bool bWovenPublished = false;
 };
 
 #else // !PLATFORM_WINDOWS

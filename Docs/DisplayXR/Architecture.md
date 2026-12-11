@@ -128,12 +128,16 @@ calls):
 | `STOPPING` | `xrEndSession`; the frame loop parks (no frame calls, the game thread gets no image). |
 | `READY` after a stop | `xrBeginSession` again; the parked loop submits empty frames until `VISIBLE`, then the frame loop resumes. |
 | `EXITING` | Requests engine exit, once. |
-| `LOSS_PENDING`, instance loss pending, or `XR_ERROR_SESSION_LOST` / `XR_ERROR_INSTANCE_LOST` from a frame call or `xrPollEvent` | The loop parks for good. On its next `UpdateViewport` the device destroys the compositor and the session (the instance stays), and reports stereo off, so UE renders one normal 2D view. Under the shell, where UE's own window is hidden, the app exits instead. |
+| `LOSS_PENDING`, instance loss pending, or `XR_ERROR_SESSION_LOST` / `XR_ERROR_INSTANCE_LOST` from a frame call or `xrPollEvent` | The loop parks for good. On its next `UpdateViewport` the device destroys the compositor and the session (the instance stays), and reports stereo off from that frame on, so UE renders one normal 2D view. The editor's in-tab preview stops drawing the last woven frame. Under the shell, where UE's own window is hidden, the app exits instead. |
 
 If the compositor cannot start (UE not on D3D12, session creation fails, the
 session never begins), the device also reports stereo off and UE renders 2D.
-The editor re-arms both at the next play session; a game stays 2D for the rest
-of the run (the instance is not re-created).
+Stereo only turns off in `UpdateViewport`, on the game thread before the
+frame's draw, so it never changes in the middle of a frame. The editor
+re-arms both at the next play session; a game stays 2D for the rest of the
+run. After an instance loss (over IPC: the service stopped) no new session
+can start, because the instance is not re-created: the editor stays 2D until
+it is restarted, and the log says so.
 
 ## Component interface (game code)
 
