@@ -116,6 +116,30 @@ and 1 of that mode's grid. The tile-vs-view distinction, and what an N-view
 opt-in would take, are in
 [CompositorIntegration.md](./CompositorIntegration.md#views-vs-tiles).
 
+## Session lifecycle
+
+The session is begun and warmed to VISIBLE in `CreateSessionWithGraphics`,
+before the compositor thread starts. After that the compositor thread owns the
+runtime's events (`FDisplayXRSession::PumpEvents`, serialized with the frame
+calls):
+
+| Event | What the plugin does |
+|---|---|
+| `STOPPING` | `xrEndSession`; the frame loop parks (no frame calls, the game thread gets no image). |
+| `READY` after a stop | `xrBeginSession` again; the parked loop submits empty frames until `VISIBLE`, then the frame loop resumes. |
+| `EXITING` | Requests engine exit, once. |
+| `LOSS_PENDING`, instance loss pending, or `XR_ERROR_SESSION_LOST` / `XR_ERROR_INSTANCE_LOST` from a frame call or `xrPollEvent` | The loop parks for good. On its next `UpdateGameWindow` the device destroys the compositor and the session (the instance stays), and reports stereo off from that frame on, so UE renders one normal 2D view. The editor's in-tab preview stops drawing the last woven frame. Under the shell, where UE's own window is hidden, the app exits instead. |
+
+If the compositor cannot start (UE not on D3D12, session creation fails, the
+session never begins), the device also reports stereo off and UE renders 2D.
+Stereo only turns off in `UpdateGameWindow` (called from `UpdateViewport` on
+UE 5.7, from `OnStartGameFrame` on UE 5.8), on the game thread before the
+frame's draw, so it never changes in the middle of a frame. The editor
+re-arms both at the next play session; a game stays 2D for the rest of the
+run. After an instance loss (over IPC: the service stopped) no new session
+can start, because the instance is not re-created: the editor stays 2D until
+it is restarted, and the log says so.
+
 ## Component interface (game code)
 
 Game code and Blueprint nodes never call `FDisplayXRSession` directly. They go through `FDisplayXRPlatform` (static helpers in `DisplayXRPlatform.h`):

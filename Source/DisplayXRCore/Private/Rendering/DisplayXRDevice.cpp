@@ -548,7 +548,7 @@ bool FDisplayXRDevice::GetCurrentPose(int32 DeviceId, FQuat& OutOrientation, FVe
 bool FDisplayXRDevice::IsHeadTrackingAllowed() const
 {
 	// See the header: FHeadMountedDisplayBase would answer IsStereoEnabled() ||
-	// IsHeadTrackingEnforced(), and our IsStereoEnabled() is always true, so games would
+	// IsHeadTrackingEnforced(), and our IsStereoEnabled() is true whenever 3D runs, so games would
 	// read "the HMD owns the camera". A fixed display does not. Skipping the base class
 	// still honours vr.HeadTracking.bEnforced for anyone who wants those paths back.
 	return IsHeadTrackingEnforced();
@@ -935,16 +935,26 @@ bool FDisplayXRDevice::GetHMDDistortionEnabled(EShadingPath ShadingPath) const
 // IStereoRendering
 // =============================================================================
 
+bool FDisplayXRDevice::IsStereoUnavailable() const
+{
+	return bStereoUnavailable.Load();
+}
+
 bool FDisplayXRDevice::IsStereoEnabled() const
 {
-	return true;
+	// On while 3D can run, as before. Off when it cannot: with the compositor
+	// unable to start or the session lost nothing reaches the display, and UE
+	// would keep rendering two views into a target nobody presents (a black
+	// window). Off, UE renders a plain 2D view (see ShouldUseSeparateRenderTarget).
+	return !IsStereoUnavailable();
 }
 
 bool FDisplayXRDevice::EnableStereo(bool stereo)
 {
-	UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] EnableStereo(%d) -> true"), WorldCtxTag(), stereo ? 1 : 0);
+	const bool bStereoOn = IsStereoEnabled();
+	UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] EnableStereo(%d) -> %d"), WorldCtxTag(), stereo ? 1 : 0, bStereoOn ? 1 : 0);
 	GLog->Flush();
-	return true;
+	return bStereoOn;
 }
 
 void FDisplayXRDevice::AdjustViewRect(const int32 ViewIndex, int32& X, int32& Y, uint32& SizeX, uint32& SizeY) const
@@ -1091,6 +1101,14 @@ IStereoRenderTargetManager* FDisplayXRDevice::GetRenderTargetManager()
 
 bool FDisplayXRDevice::ShouldUseSeparateRenderTarget() const
 {
+	// 3D unavailable: no separate target, so FSceneViewport frees it and UE
+	// renders straight into its own back buffer (UE's OpenXRHMD ties this to
+	// IsStereoEnabled the same way).
+	if (IsStereoUnavailable())
+	{
+		return false;
+	}
+
 	// Editor in-tab texture mode (#38): NO separate render target. Slate takes
 	// the stereo-composite path for any window whose backing viewport has
 	// UseSeparateRenderTarget() && IsStereoscopic3D() — it renders the ENTIRE
@@ -1539,6 +1557,21 @@ void FDisplayXRDevice::UpdateGameWindow(SViewport* ViewportWidget)
 				Compositor.Reset();
 			}
 		}
+
+		// One-shot: no compositor now means no 3D until the next re-arm. Say so
+		// to UE (IsStereoEnabled) so it renders 2D instead of two views nobody
+		// presents.
+		if (!Compositor)
+		{
+			bStereoUnavailable.Store(true);
+			UE_LOG(LogDisplayXRDevice, Warning, TEXT("[%s] DisplayXR Device: 3D could not start — rendering 2D"), WorldCtxTag());
+		}
+	}
+
+	// Lost session (the compositor thread has parked): tear down, render 2D.
+	if (Compositor && Session && Session->IsSessionLost())
+	{
+		ShutdownCompositorAfterSessionLoss();
 	}
 
 	// Tick compositor for deferred swapchain creation
@@ -1602,6 +1635,53 @@ void FDisplayXRDevice::ShutdownCompositorForSessionEnd()
 	PendingUI_RT.Reset();
 }
 
+void FDisplayXRDevice::ShutdownCompositorAfterSessionLoss()
+{
+	check(IsInGameThread());
+
+	UE_LOG(LogDisplayXRDevice, Warning, TEXT("[%s] DisplayXR session lost: tearing down the compositor, rendering 2D"),
+		WorldCtxTag());
+	GLog->Flush();
+
+	// As at session end: the render thread must be idle before the swapchain
+	// goes away under UE's viewport targets, and it must have dropped any image
+	// still waiting for its UI composite.
+	FlushRenderingCommands();
+	PendingUI_RT.Reset();
+
+	// Stops and joins the (parked) compositor thread, destroys the swapchain
+	// and the overlay window. Only then is the session destroyed: no frame call
+	// can race it (OpenXR: destroy a session that is lost).
+	Compositor.Reset();
+	Session->DestroySession();
+
+	// Same bookkeeping as ShutdownCompositorForSessionEnd. Creation stays
+	// latched (bCompositorCreationAttempted), so no new compositor is built for
+	// this run; IsStereoUnavailable keeps stereo and the separate render target
+	// off from this frame on.
+	bSwapchainRTReallocPending = true;
+	CachedWindowW = 0;
+	CachedWindowH = 0;
+	bStereoUnavailable.Store(true);
+
+	if (Session->IsInstanceLost())
+	{
+		UE_LOG(LogDisplayXRDevice, Warning,
+			TEXT("[%s] The runtime instance was lost (did the DisplayXR service stop?): 3D stays off until the app is restarted"),
+			WorldCtxTag());
+	}
+
+	// Under the shell the module's window hider keeps UE's own window clipped
+	// to nothing for the whole run, so a 2D fallback would never be seen: exit
+	// instead. (A lost service is the usual cause, and the shell exits on that
+	// too.)
+	if (!FPlatformMisc::GetEnvironmentVariable(TEXT("DISPLAYXR_WORKSPACE_SESSION")).IsEmpty())
+	{
+		UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] Workspace session lost: requesting app exit"), WorldCtxTag());
+		FPlatformMisc::RequestExit(false);
+	}
+}
+
 void FDisplayXRDevice::RearmCompositorCreation()
 {
 	check(IsInGameThread());
@@ -1609,6 +1689,8 @@ void FDisplayXRDevice::RearmCompositorCreation()
 	// Re-arm even if a compositor somehow survived: UpdateGameWindow only builds
 	// one when the pointer is null, so this cannot double-create.
 	bCompositorCreationAttempted = false;
+	// The new attempt decides again whether 3D can start.
+	bStereoUnavailable.Store(false);
 	// The next UpdateGameWindow re-installs the move/resize subclass on the new
 	// session's window.
 	bWndProcHookSuppressed = false;

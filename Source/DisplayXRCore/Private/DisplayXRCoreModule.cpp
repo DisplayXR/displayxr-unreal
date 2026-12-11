@@ -586,6 +586,13 @@ FTextureRHIRef FDisplayXRCoreModule::GetWovenTextureRHI_GameThread()
 	return nullptr;
 }
 
+bool FDisplayXRCoreModule::HasCompositor_GameThread()
+{
+	check(IsInGameThread());
+	FDisplayXRDevice* Device = GetActiveDisplayXRDevice();
+	return Device && Device->GetCompositor() != nullptr;
+}
+
 void* FDisplayXRPlatform::OverrideCompositorHWND = nullptr;
 void* FDisplayXRPlatform::SavedShellForegroundHWND = nullptr;
 bool FDisplayXRPlatform::bRequestSharedTextureBinding = false;

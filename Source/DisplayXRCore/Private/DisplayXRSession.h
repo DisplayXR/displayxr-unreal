@@ -218,9 +218,59 @@ public:
 	 * the compositor thread (serialized with xrWaitFrame/Begin/End) — polling on
 	 * the game thread while the compositor thread is mid-frame deadlocks the
 	 * in-process native compositor. Handles XR_SESSION_STATE_STOPPING by ending
-	 * the session and parking the frame loop. No-op until the session exists.
+	 * the session and parking the frame loop, READY after that by beginning it
+	 * again (see IsRestartWarming), and LOSS_PENDING / instance loss by parking
+	 * it for good (see IsSessionLost). No-op until the session exists.
 	 */
 	void PumpEvents();
+
+	/**
+	 * True between the xrBeginSession of a session that was stopped and begun
+	 * again (READY in PumpEvents) and its first VISIBLE/FOCUSED. The compositor
+	 * thread submits empty frames meanwhile (the runtime only advances the
+	 * state through frames) and calls OnRestartWarmFrame after each; the game
+	 * thread gets no image until IsSessionRunning. Compositor thread only.
+	 */
+	bool IsRestartWarming() const { return bRestartWarming; }
+
+	/** Compositor thread, after each empty warm-up frame: gives up waiting for
+	 *  VISIBLE after as many frames as the warm-up at session creation, and
+	 *  marks the session running anyway (the poll keeps advancing it). */
+	void OnRestartWarmFrame();
+
+	/**
+	 * True once the runtime reported this session or its instance lost:
+	 * XR_SESSION_STATE_LOSS_PENDING, XrEventDataInstanceLossPending, or
+	 * XR_ERROR_SESSION_LOST / XR_ERROR_INSTANCE_LOST from a frame call or
+	 * xrPollEvent (the runtime's IPC client reports a dead service only that
+	 * way). The frame loop stays parked from then on; the device tears the
+	 * compositor down and renders 2D. Cleared when a new session is created.
+	 * Any thread.
+	 */
+	bool IsSessionLost() const { return bSessionLost.Load(); }
+
+	/**
+	 * True once the loss was of the instance (XrEventDataInstanceLossPending,
+	 * or XR_ERROR_INSTANCE_LOST: over IPC, the service stopped). The instance is
+	 * not re-created, so no later session can start in this process. Never
+	 * cleared. Any thread.
+	 */
+	bool IsInstanceLost() const { return bInstanceLost.Load(); }
+
+	/** Compositor thread: flag the loss (see IsSessionLost) and park the frame
+	 *  loop. Why names the source, for the log; bInstance marks an instance
+	 *  loss (see IsInstanceLost). Idempotent. */
+	void MarkSessionLost(const TCHAR* Why, bool bInstance = false);
+
+	/**
+	 * Destroy the session and its children (hand trackers, action spaces, view
+	 * space), ending it first if it is still running; the instance stays. The
+	 * mode table and a RequestDisplayMode still waiting for its answer go with
+	 * it. Game thread, with no compositor thread running: Shutdown (after its
+	 * runtime-unloaded check), and the device after a loss once the compositor
+	 * is gone.
+	 */
+	void DestroySession();
 
 	/** Check if the session is active (instance created, display info available). */
 	bool IsActive() const { return bActive; }
@@ -464,6 +514,15 @@ private:
 	// Set once when XR_SESSION_STATE_EXITING is handled, so the app requests
 	// engine exit exactly once (PumpEvents runs every parked-loop iteration).
 	bool bExitRequested = false;
+	// A stopped session begun again, not yet VISIBLE (IsRestartWarming), and
+	// the empty frames it may still take. Compositor thread only.
+	bool bRestartWarming = false;
+	int32 RestartWarmFramesLeft = 0;
+	// Written by the compositor thread (MarkSessionLost) and by
+	// CreateSessionWithGraphics; read by the game thread (the device).
+	TAtomic<bool> bSessionLost{false};
+	// Set with bSessionLost when the instance went too (IsInstanceLost).
+	TAtomic<bool> bInstanceLost{false};
 	// XR_DXR_view_rig availability, probed before xrCreateInstance.
 	bool bHasViewRig = false;
 	// Its advertised extensionVersion (0 = absent). Gates ONLY the rig-scoped
