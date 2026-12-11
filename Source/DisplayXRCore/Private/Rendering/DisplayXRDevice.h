@@ -9,6 +9,7 @@
 #include "SceneViewExtension.h"
 #include "DisplayXRSession.h"
 #include "DisplayXRCompositor.h"
+#include "DisplayXRDebugCanvasLayers.h"
 #include "RenderGraphBuilder.h"
 
 /**
@@ -239,10 +240,10 @@ private:
 	bool bUIPerEyeTiles = true;
 
 	// Latched at construction: the debug canvas (on-screen debug messages, stat
-	// text, the console) is painted into the window UI layer, which the per-eye
-	// UI path composites into every tile, instead of UE's default face-locked
-	// stereo layer. See GetStereoLayers().
+	// text, the console) is composited flat into every eye tile with the window
+	// UI, instead of UE's default face-locked stereo layer. See GetStereoLayers().
 	bool bDebugCanvasInUILayer = false;
+	TUniquePtr<FDisplayXRDebugCanvasLayers> DebugCanvasLayers;
 
 	// True when this frame's atlas goes through UE's own render target so the
 	// window UI Slate paints can be composited into every eye tile: game path

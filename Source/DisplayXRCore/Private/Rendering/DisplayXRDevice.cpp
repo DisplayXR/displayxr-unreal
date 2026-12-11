@@ -322,13 +322,20 @@ FDisplayXRDevice::FDisplayXRDevice(const FAutoRegister& AutoRegister, FDisplayXR
 	, Session(InSession)
 {
 	bUIPerEyeTiles = CVarDisplayXRUIPerEyeTiles.GetValueOnGameThread() != 0;
-	// Same conditions as UsesUIPerEyeTiles(), minus the compositor, which does
-	// not exist yet. Must not change later: see GetStereoLayers(). The editor
-	// keeps UE's default (its preview has its own hand-off).
-	bDebugCanvasInUILayer = bUIPerEyeTiles
+	// Same conditions as UsesUIPerEyeTiles(), with the compositor's own
+	// (Windows, D3D12) in place of the compositor, which does not exist yet.
+	// Must not change later: see GetStereoLayers(). The editor keeps UE's
+	// default (its preview has its own hand-off).
+	bDebugCanvasInUILayer = PLATFORM_WINDOWS
+		&& bUIPerEyeTiles
 		&& !GIsEditor
+		&& GDynamicRHI && RHIGetInterfaceType() == ERHIInterfaceType::D3D12
 		&& !FDisplayXRPlatform::bRequestSharedTextureBinding
 		&& !FDisplayXRCompositor::WantsArrayCopyPath();
+	if (bDebugCanvasInUILayer)
+	{
+		DebugCanvasLayers = MakeUnique<FDisplayXRDebugCanvasLayers>();
+	}
 	UE_LOG(LogDisplayXRDevice, Log, TEXT("[%s] DisplayXR Device: Created (UI per eye tile: %s, debug text in the UI layer: %s)"),
 		WorldCtxTag(), bUIPerEyeTiles ? TEXT("on") : TEXT("off"), bDebugCanvasInUILayer ? TEXT("yes") : TEXT("no"));
 
@@ -354,18 +361,22 @@ IStereoLayers* FDisplayXRDevice::GetStereoLayers()
 	// FDefaultStereoLayers, which renders that canvas as a face-locked quad
 	// 1 m in front of the camera and 1.2 m wide (GetDebugCanvasLayerDesc):
 	// right for a headset, but on a 3D display it floats in front of the
-	// screen, far too large. With no stereo layers UE paints the canvas into
-	// the window like any 2D game, and the per-eye UI path composites it into
-	// every tile at the screen plane, the same as UMG.
+	// screen, far too large. FDisplayXRDebugCanvasLayers only records the
+	// layer, and RenderTexture_RenderThread composites its texture flat into
+	// every tile at the screen plane, like UMG.
+	//
+	// Not nullptr: without stereo layers UE paints the canvas straight into
+	// the window target, writing colour but no alpha, so the per-eye
+	// composite would add it to the scene (shadows and backgrounds vanish).
+	// The layer texture carries alpha.
 	//
 	// The answer must not change while the game runs: the canvas only
-	// destroys its layer through GetStereoLayers(), so switching to nullptr
-	// would strand a layer. Hence the flag is latched at construction.
+	// destroys its layer through GetStereoLayers(). Hence the latch.
 	//
 	// UStereoLayerComponent quads are not drawn in this mode.
-	if (bDebugCanvasInUILayer)
+	if (DebugCanvasLayers)
 	{
-		return nullptr;
+		return DebugCanvasLayers.Get();
 	}
 	return FHeadMountedDisplayBase::GetStereoLayers();
 }
@@ -373,15 +384,17 @@ IStereoLayers* FDisplayXRDevice::GetStereoLayers()
 FIntPoint FDisplayXRDevice::GetIdealDebugCanvasRenderTargetSize() const
 {
 	// UGameViewportClient::Draw lays the debug canvas out in this size whenever
-	// stereo is on, then scales it to the target it paints into. The base
-	// 1024x1024 suits a layer texture; painted into the window it would
-	// stretch the text, so use the game viewport's own size.
+	// stereo is on, then scales it to the layer texture, which is
+	// viewport-sized. The base 1024x1024 would stretch the text. The layer
+	// canvas runs at DPI scale 1, so divide by the viewport's DPI scale to
+	// draw the text at the size a 2D game shows it.
 	if (bDebugCanvasInUILayer && GEngine && GEngine->GameViewport && GEngine->GameViewport->Viewport)
 	{
 		const FIntPoint Size = GEngine->GameViewport->Viewport->GetSizeXY();
+		const float DPIScale = FMath::Max(GEngine->GameViewport->GetDPIScale(), 0.1f);
 		if (Size.X > 0 && Size.Y > 0)
 		{
-			return Size;
+			return FIntPoint(FMath::Max(FMath::RoundToInt(Size.X / DPIScale), 1), FMath::Max(FMath::RoundToInt(Size.Y / DPIScale), 1));
 		}
 	}
 	return FHeadMountedDisplayBase::GetIdealDebugCanvasRenderTargetSize();
@@ -1172,6 +1185,22 @@ void FDisplayXRDevice::RenderTexture_RenderThread(FRDGBuilder& GraphBuilder, FRD
 		{
 			AddXRCopyTexturePass(GraphBuilder, RDG_EVENT_NAME("DisplayXRUIToEyeTile"),
 				SrcTexture, UIRect, DstRDG, Tile, Options);
+		}
+	}
+
+	// The debug canvas on top, from its own viewport-sized texture: drawn by
+	// Slate before this call, premultiplied, with alpha. See GetStereoLayers().
+	if (FRHITexture* DebugCanvasRHI = DebugCanvasLayers ? DebugCanvasLayers->GetDebugCanvasTexture_RenderThread() : nullptr)
+	{
+		FRDGTextureRef DebugCanvas = RegisterExternalTexture(GraphBuilder, DebugCanvasRHI, TEXT("DisplayXRDebugCanvas"));
+		const FIntRect DebugRect(FIntPoint::ZeroValue, DebugCanvas->Desc.Extent);
+		for (const FIntRect& Tile : PendingUI_RT.TileRects)
+		{
+			if (!Tile.IsEmpty())
+			{
+				AddXRCopyTexturePass(GraphBuilder, RDG_EVENT_NAME("DisplayXRDebugCanvasToEyeTile"),
+					DebugCanvas, DebugRect, DstRDG, Tile, Options);
+			}
 		}
 	}
 
