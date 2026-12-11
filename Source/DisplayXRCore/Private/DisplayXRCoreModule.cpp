@@ -285,10 +285,14 @@ void FDisplayXRCoreModule::StartupModule()
 		PostEngineInitHandle = FCoreDelegates::OnPostEngineInit.AddRaw(this, &FDisplayXRCoreModule::RegisterDevInputProcessor);
 	}
 
+#if !UE_BUILD_SHIPPING
+	// A developer tool like the I key: not in Shipping, where a console or an
+	// Execute Console Command node could still write files with it (#99).
 	AtlasCaptureCmd = MakeUnique<FAutoConsoleCommand>(
 		TEXT("DisplayXR.CaptureAtlas"),
 		TEXT("Capture the current swapchain atlas to %USERPROFILE%\\Pictures\\DisplayXR\\<ProjectName>-<N>_<cols>x<rows>.png."),
 		FConsoleCommandDelegate::CreateStatic(&FDisplayXRAtlasCapture::RequestCapture));
+#endif
 
 	UE_LOG(LogDisplayXRCore, Log, TEXT("DisplayXR: Core module started (custom HMD path)"));
 }
