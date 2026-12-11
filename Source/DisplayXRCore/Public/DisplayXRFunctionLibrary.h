@@ -44,7 +44,8 @@ public:
 	 * has not taken effect yet. The runtime answers on the DisplayXR Events
 	 * subsystem: OnDisplayModeChanged when the mode changed, or
 	 * OnDisplayModeRequestDenied when it refused (for example when another app
-	 * or the shell owns the display).
+	 * or the shell owns the display). Asking for the mode already in use
+	 * answers with OnDisplayModeChanged right away.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "DisplayXR")
 	static bool RequestDisplayMode(bool bMode3D);

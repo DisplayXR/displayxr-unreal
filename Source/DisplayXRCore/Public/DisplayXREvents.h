@@ -33,7 +33,9 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FDisplayXRDisplayModeRequestDenied,
  * RequestDisplayMode only sends a request. The answer comes here:
  * OnDisplayModeChanged when the rendering mode changed (for any reason: the
  * game's request, the shell, a hotkey), or OnDisplayModeRequestDenied when the
- * runtime refused the game's request.
+ * runtime refused the game's request. A request for the mode already in use
+ * is answered at once with OnDisplayModeChanged. Each request gets one answer;
+ * a request the game has since replaced with a newer one gets none.
  *
  * Blueprint: Get Engine Subsystem (DisplayXR Events Subsystem), then bind.
  */
@@ -43,7 +45,8 @@ class DISPLAYXRCORE_API UDisplayXREventsSubsystem : public UEngineSubsystem
 	GENERATED_BODY()
 
 public:
-	/** The rendering mode changed. bMode3D is true for a 3D (multi-view) mode. */
+	/** The rendering mode changed, or the game asked for the mode already in use.
+	 *  bMode3D is true for a 3D (multi-view) mode. */
 	UPROPERTY(BlueprintAssignable, Category = "DisplayXR")
 	FDisplayXRDisplayModeChanged OnDisplayModeChanged;
 

@@ -956,6 +956,7 @@ void FDisplayXRSession::ApplyRenderingMode_Locked(const XrDisplayRenderingModeIn
 		VC.DisplayPixelH = (int32)(M.viewHeightPixels / M.viewScaleY);
 	}
 	ViewConfigReadIndex.Store(WriteIdx);
+	AppliedModeIndex = (int32)M.modeIndex;
 
 	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s — mode %u '%s' (%s): %dx%d tiles, scale %.2fx%.2f, display %dx%d px"),
 		Why, M.modeIndex, ANSI_TO_TCHAR(M.modeName), M.hardwareDisplay3D ? TEXT("3D") : TEXT("2D"),
@@ -1526,12 +1527,14 @@ bool FDisplayXRSession::RequestDisplayMode(bool bMode3D)
 	// (XR_DXR_display_info v17). So the view config is never touched here.
 	int32 ModeIndex = -1;
 	bool bHaveTable = false;
+	bool bAlreadyActive = false;
 	{
 		FScopeLock Lock(&RenderingModeLock);
 		bHaveTable = RenderingModes.Num() > 0;
 		if (const XrDisplayRenderingModeInfoDXR* M = FindModeForKind(RenderingModes, bMode3D))
 		{
 			ModeIndex = (int32)M->modeIndex;
+			bAlreadyActive = ModeIndex == AppliedModeIndex;
 		}
 	}
 
@@ -1549,9 +1552,29 @@ bool FDisplayXRSession::RequestDisplayMode(bool bMode3D)
 			UE_LOG(LogDisplayXRSession, Warning, TEXT("DisplayXR Session: %s request failed (%d)"), Kind, (int)Result);
 			return false;
 		}
-		FScopeLock Lock(&RenderingModeLock);
-		ApplyPreTableLayout(bMode3D);
+		{
+			FScopeLock Lock(&RenderingModeLock);
+			ApplyPreTableLayout(bMode3D);
+		}
 		UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s requested (runtime without a mode table: fixed layout applied)"), Kind);
+		// No event follows on such a runtime: the switch is the answer.
+		UDisplayXREventsSubsystem::BroadcastDisplayModeChanged(bMode3D);
+		return true;
+	}
+
+	if (bAlreadyActive)
+	{
+		// The runtime sends a mode-changed event only for an actual change, so
+		// a request for the current mode would get no answer. Answer it here,
+		// and still send the hardware state below in case the lens differs.
+		// Nothing is left pending: this request has had its answer.
+		PendingModeRequest.Store(-1);
+		UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: %s requested: rendering mode %d is already active"), Kind, ModeIndex);
+		UDisplayXREventsSubsystem::BroadcastDisplayModeChanged(bMode3D);
+		if (xrRequestDisplayModeFunc)
+		{
+			xrRequestDisplayModeFunc(Session, bMode3D ? XR_DISPLAY_MODE_3D_DXR : XR_DISPLAY_MODE_2D_DXR);
+		}
 		return true;
 	}
 
@@ -2080,15 +2103,31 @@ void FDisplayXRSession::PumpEvents()
 		{
 			// The only answer a denied request gets (v17): the runtime does not
 			// queue it for later. One RequestDisplayMode can send two calls and
-			// so get two denials; the game hears about the first.
+			// so get two denials, and an earlier request's denial can arrive
+			// after the game has asked again. The kind comes from the event
+			// itself, and the game hears only about the request still pending
+			// (the latest), once.
 			const auto* DE = (const XrEventDataDisplayModeRequestDeniedDXR*)&EventData;
 			const EDisplayXRModeDenialReason Reason = UDisplayXREventsSubsystem::ReasonFromRuntime((int32)DE->reason);
 			UE_LOG(LogDisplayXRSession, Warning, TEXT("DisplayXR Session: display mode request denied: %s (mode %d, hardware %d)"),
 				*UEnum::GetValueAsString(Reason), (int32)DE->requestedModeIndex, DE->requestedHardware3D);
-			const int32 Pending = PendingModeRequest.Exchange(-1);
-			if (Pending >= 0)
+			int32 DeniedKind = -1;
+			if (DE->requestedHardware3D >= 0)
 			{
-				UDisplayXREventsSubsystem::BroadcastDisplayModeRequestDenied(Pending == 1, Reason);
+				DeniedKind = DE->requestedHardware3D != 0 ? 1 : 0;
+			}
+			else if (DE->requestedModeIndex != XR_DISPLAY_MODE_INDEX_NONE_DXR)
+			{
+				FScopeLock Lock(&RenderingModeLock);
+				if (const XrDisplayRenderingModeInfoDXR* M = FindModeByIndex(RenderingModes, (int32)DE->requestedModeIndex))
+				{
+					DeniedKind = (M->hardwareDisplay3D && M->viewCount >= 2) ? 1 : 0;
+				}
+			}
+			int32 Expected = DeniedKind;
+			if (DeniedKind >= 0 && PendingModeRequest.CompareExchange(Expected, -1))
+			{
+				UDisplayXREventsSubsystem::BroadcastDisplayModeRequestDenied(DeniedKind == 1, Reason);
 			}
 		}
 		else if (EventData.type == (XrStructureType)XR_TYPE_EVENT_DATA_HARDWARE_DISPLAY_STATE_CHANGED_DXR)

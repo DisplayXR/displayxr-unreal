@@ -492,6 +492,9 @@ private:
 	// thread (PumpEvents) can both write it. Readers stay lock-free.
 	TArray<XrDisplayRenderingModeInfoDXR> RenderingModes;
 	mutable FCriticalSection RenderingModeLock;
+	// modeIndex of the mode whose layout is applied now (ApplyRenderingMode_Locked),
+	// INDEX_NONE before the first. Guarded by RenderingModeLock.
+	int32 AppliedModeIndex = INDEX_NONE;
 
 	// View config (updated on display mode change)
 	FDisplayXRViewConfig ViewConfigBuffer[2];
