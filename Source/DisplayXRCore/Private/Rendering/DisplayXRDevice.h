@@ -89,6 +89,14 @@ public:
 		const EControllerHand Hand, FXRHandTrackingState& HandTrackingState) override;
 	virtual void ResetOrientationAndPosition(float Yaw) override;
 	virtual void OnBeginPlay(FWorldContext& InWorldContext) override;
+	// Every engine version: open the game window on the 3D display (#93). On
+	// UE 5.8 also UpdateViewport's per-frame window work (#92, see below).
+	virtual bool OnStartGameFrame(FWorldContext& WorldContext) override;
+
+	/** Module startup, before UE creates the game window: seed -WinX/-WinY
+	 *  with the panel origin so the window is created on the 3D display
+	 *  instead of flashing on the primary monitor first (#93). */
+	static void SeedGameWindowPosition();
 
 	// --- IHeadMountedDisplay ---
 	virtual bool IsHMDConnected() override;
@@ -133,9 +141,8 @@ public:
 		TArray<FTextureRHIRef>& OutShaderResourceTextures, uint32 NumSamples = 1) override;
 #else
 	// UE 5.8 dropped UpdateViewport and the singular allocator (#92):
-	// OnStartGameFrame does UpdateViewport's work, and the plural allocator
-	// makes the target the singular one used to.
-	virtual bool OnStartGameFrame(FWorldContext& WorldContext) override;
+	// OnStartGameFrame (declared above) does UpdateViewport's work, and the
+	// plural allocator makes the target the singular one used to.
 	virtual bool AllocateRenderTargetTextures(FRHICommandListBase& RHICmdList, uint32 SizeX, uint32 SizeY,
 		uint8 Format, uint32 NumLayers, ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags,
 		TArray<FTextureRHIRef>& OutTargetableTextures,
@@ -302,6 +309,25 @@ private:
 	// DisplayXR panel pixel dims when HWND is stale / off-screen / platform-
 	// unavailable, so the plugin still produces a valid content region.
 	void CacheWindowSize() const;
+
+	// --- Open on the 3D display (#93) ---
+
+	// A windowed game opens where Windows puts it (the primary monitor), so it
+	// is moved onto the panel once at start. Fullscreen modes need none of
+	// this: UE sizes them from GetHMDMonitorInfo. Stage 0 = not tried yet,
+	// 1 = moved, waiting for the DPI change to settle before the final fit,
+	// 2 = done (or nothing to do).
+	int32 WindowPlacementStage = 0;
+	int32 WindowPlacementFramesLeft = 0;
+	// Step 2 checks a windowed-fullscreen window still covers the panel
+	// (after the DPI change) instead of centring a windowed one.
+	bool bWindowPlacementFillsPanel = false;
+	// SeedGameWindowPosition put -WinX/-WinY on the command line (the game did not).
+	static bool bSeededGameWindowPosition;
+	// After placement: a later switch into windowed fullscreen is checked once.
+	int32 FullscreenFitFrames = 0;
+	bool bFullscreenFitDone = false;
+	void PlaceGameWindowOnDisplay();
 
 	// --- 2D UI per eye tile (game path) — see Docs/DisplayXR/UICompositing.md ---
 

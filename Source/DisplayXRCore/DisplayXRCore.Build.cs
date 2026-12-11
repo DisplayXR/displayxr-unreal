@@ -31,6 +31,7 @@ public class DisplayXRCore : ModuleRules
 			"Renderer",
 			"Slate",
 			"SlateCore",
+			"ApplicationCore",
 			"Projects",
 			"Json",
 			"JsonUtilities",

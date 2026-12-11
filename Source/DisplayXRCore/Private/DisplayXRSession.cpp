@@ -851,6 +851,23 @@ void FDisplayXRSession::QueryDisplayInfo()
 	XrSystemProperties SystemProps = {XR_TYPE_SYSTEM_PROPERTIES};
 	XrDisplayInfoDXR DisplayInfoExt = {};
 	DisplayInfoExt.type = (XrStructureType)XR_TYPE_DISPLAY_INFO_DXR;
+
+	// Where the panel sits on the desktop, so the game window can open there
+	// (#93). Chain both the v16 origin and the v18 full info behind the display
+	// info, as the Unity plug-in does: both belong to the enabled
+	// XR_DXR_display_info, and a runtime skips a struct of its own extension
+	// that is newer than it. Sentinels first: an older runtime leaves the fields
+	// untouched, and (0,0) is a real answer (a panel that is the primary).
+	XrDisplayDesktopPositionDXR DesktopPos = {};
+	DesktopPos.type = (XrStructureType)XR_TYPE_DISPLAY_DESKTOP_POSITION_DXR;
+	DesktopPos.left = INT32_MIN;
+	DesktopPos.top = INT32_MIN;
+	XrDisplayDesktopInfoDXR DesktopInfo = {};
+	DesktopInfo.type = (XrStructureType)XR_TYPE_DISPLAY_DESKTOP_INFO_DXR;
+	DesktopInfo.desktopRect.offset.x = INT32_MIN;
+	DesktopInfo.desktopRect.offset.y = INT32_MIN;
+	DesktopPos.next = &DesktopInfo;
+	DisplayInfoExt.next = &DesktopPos;
 	// XR_EXT_hand_tracking system support rides the same query, chained in
 	// front of the display info (only when the extension was enabled — an
 	// unknown struct type in the chain is a validation failure).
@@ -892,6 +909,40 @@ void FDisplayXRSession::QueryDisplayInfo()
 		UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: Display %.3f x %.3f m, %d x %d px"),
 			DisplayInfo.DisplayWidthMeters, DisplayInfo.DisplayHeightMeters,
 			DisplayInfo.DisplayPixelWidth, DisplayInfo.DisplayPixelHeight);
+
+		FDisplayXRDesktopPlacement& P = DesktopPlacement;
+		P = FDisplayXRDesktopPlacement();
+		if (DesktopInfo.desktopRect.offset.x != INT32_MIN && DesktopInfo.desktopRect.offset.y != INT32_MIN
+			&& DesktopInfo.desktopRect.extent.width > 0 && DesktopInfo.desktopRect.extent.height > 0)
+		{
+			P.bHasOrigin = true;
+			P.bHasFullInfo = true;
+			P.Origin = FIntPoint(DesktopInfo.desktopRect.offset.x, DesktopInfo.desktopRect.offset.y);
+			P.Size = FIntPoint(DesktopInfo.desktopRect.extent.width, DesktopInfo.desktopRect.extent.height);
+			P.bIsPrimary = DesktopInfo.isPrimary == XR_TRUE;
+			P.bPanelConfirmed = DesktopInfo.isPanelConfirmed == XR_TRUE;
+			DesktopInfo.deviceName[XR_MAX_DISPLAY_DEVICE_NAME_SIZE_DXR - 1] = 0;
+			P.DeviceName = UTF8_TO_TCHAR(DesktopInfo.deviceName);
+			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: panel monitor '%s' at %d,%d, %dx%d px (primary %d, 3D panel confirmed %d)"),
+				*P.DeviceName, P.Origin.X, P.Origin.Y, P.Size.X, P.Size.Y, (int)P.bIsPrimary, (int)P.bPanelConfirmed);
+		}
+		else if (DesktopPos.left == 0 && DesktopPos.top == 0)
+		{
+			// v16: (0, 0) means the primary monitor or an unknown position.
+			// Either way there is nowhere better to move the window.
+			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: panel origin 0,0 (the primary monitor, or unknown)"));
+		}
+		else if (DesktopPos.left != INT32_MIN && DesktopPos.top != INT32_MIN)
+		{
+			P.bHasOrigin = true;
+			P.Origin = FIntPoint(DesktopPos.left, DesktopPos.top);
+			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: panel origin at %d,%d (runtime without the full desktop info)"),
+				P.Origin.X, P.Origin.Y);
+		}
+		else
+		{
+			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: the runtime gave no panel position"));
+		}
 	}
 }
 
