@@ -241,6 +241,9 @@ private:
 	// 2 = done (or nothing to do).
 	int32 WindowPlacementStage = 0;
 	int32 WindowPlacementFramesLeft = 0;
+	// Step 2 checks a windowed-fullscreen window still covers the panel
+	// (after the DPI change) instead of centring a windowed one.
+	bool bWindowPlacementFillsPanel = false;
 	void PlaceGameWindowOnDisplay();
 
 	// --- 2D UI per eye tile (game path) — see Docs/DisplayXR/UICompositing.md ---

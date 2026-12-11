@@ -887,6 +887,12 @@ void FDisplayXRSession::QueryDisplayInfo()
 			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: panel monitor '%s' at %d,%d, %dx%d px (primary %d, 3D panel confirmed %d)"),
 				*P.DeviceName, P.Origin.X, P.Origin.Y, P.Size.X, P.Size.Y, (int)P.bIsPrimary, (int)P.bPanelConfirmed);
 		}
+		else if (DesktopPos.left == 0 && DesktopPos.top == 0)
+		{
+			// v16: (0, 0) means the primary monitor or an unknown position.
+			// Either way there is nowhere better to move the window.
+			UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: panel origin 0,0 (the primary monitor, or unknown)"));
+		}
 		else if (DesktopPos.left != INT32_MIN && DesktopPos.top != INT32_MIN)
 		{
 			P.bHasOrigin = true;

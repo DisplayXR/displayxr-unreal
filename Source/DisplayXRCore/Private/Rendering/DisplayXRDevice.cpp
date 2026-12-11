@@ -473,14 +473,21 @@ void FDisplayXRDevice::EnableHMD(bool bEnable)
 
 bool FDisplayXRDevice::GetHMDMonitorInfo(MonitorInfo& MonitorDesc)
 {
-	// UE asks this when it sizes a fullscreen or windowed-fullscreen game window
-	// (FSceneViewport::ResizeFrame). With the panel's desktop rect here it puts
-	// the window on the 3D display (#93). Left empty, so UE keeps its own
-	// choice, in the editor, when the runtime did not confirm a 3D panel, or
-	// when r.DisplayXR.OpenOnDisplay is 0.
+	// UE asks this when it sizes the game window (FSceneViewport::ResizeFrame,
+	// after it has set the new window mode). With the panel's desktop rect here
+	// a fullscreen or windowed-fullscreen window goes onto the 3D display at
+	// the panel's own size (#93): a lower resolution would not match the weave.
+	// UE applies the rect in windowed mode too, so it is left empty there
+	// (PlaceGameWindowOnDisplay moves a windowed game), and also in the
+	// editor, when the runtime did not confirm a 3D panel, when the process is
+	// not DPI aware (the rect is in physical pixels), or when
+	// r.DisplayXR.OpenOnDisplay is 0.
 	MonitorDesc = MonitorInfo();
 	const FDisplayXRDesktopPlacement P = FDisplayXRPlatform::GetDesktopPlacement();
+	TSharedPtr<SWindow> Window = (GEngine && GEngine->GameViewport) ? GEngine->GameViewport->GetWindow() : nullptr;
+	const bool bFullscreenWindow = Window.IsValid() && Window->GetWindowMode() != EWindowMode::Windowed;
 	if (!GIsEditor && CVarDisplayXROpenOnDisplay.GetValueOnAnyThread() != 0
+		&& bFullscreenWindow && FPlatformApplicationMisc::IsHighDPIAwarenessEnabled()
 		&& P.bHasFullInfo && P.bPanelConfirmed)
 	{
 		MonitorDesc.MonitorName = P.DeviceName;
@@ -533,6 +540,17 @@ void FDisplayXRDevice::PlaceGameWindowOnDisplay()
 		{
 			return Finish(TEXT("off (r.DisplayXR.OpenOnDisplay 0)"));
 		}
+		if (Window->GetWindowMode() == EWindowMode::WindowedFullscreen && P.bHasFullInfo && P.bPanelConfirmed
+			&& FPlatformApplicationMisc::IsHighDPIAwarenessEnabled())
+		{
+			// UE already put it on the panel (GetHMDMonitorInfo). Moving there
+			// from a monitor with another DPI makes Windows send a DPI change,
+			// and UE resizes the window by the DPI ratio: step 2 checks it.
+			bWindowPlacementFillsPanel = true;
+			WindowPlacementStage = 1;
+			WindowPlacementFramesLeft = 10;
+			return;
+		}
 		if (Window->GetWindowMode() != EWindowMode::Windowed)
 		{
 			return Finish(TEXT("fullscreen window: UE places it from GetHMDMonitorInfo"));
@@ -582,16 +600,72 @@ void FDisplayXRDevice::PlaceGameWindowOnDisplay()
 		return;
 	}
 
-	// Step 2: when the DPI change has settled, fit the window to the panel and centre it.
+	// Step 2: once the DPI change has settled.
 	if (--WindowPlacementFramesLeft > 0)
 	{
 		return;
 	}
 	const FVector2D PanelOrigin(P.Origin.X, P.Origin.Y);
 	const FVector2D PanelSize(P.Size.X, P.Size.Y);
-	const FVector2D Size = Window->GetSizeInScreen();
-	const FVector2D NewSize(FMath::Min(Size.X, PanelSize.X), FMath::Min(Size.Y, PanelSize.Y));
-	const FVector2D NewPos = PanelOrigin + (PanelSize - NewSize) * 0.5f;
+
+	if (bWindowPlacementFillsPanel)
+	{
+		// A windowed-fullscreen window must cover exactly the panel.
+		if (Window->GetWindowMode() != EWindowMode::WindowedFullscreen)
+		{
+			return Finish(TEXT("the window mode changed: placement stopped"));
+		}
+		const FVector2D Pos = Window->GetPositionInScreen();
+		const FVector2D Size = Window->GetSizeInScreen();
+		if (Pos.Equals(PanelOrigin, 0.5f) && Size.Equals(PanelSize, 0.5f))
+		{
+			return Finish(TEXT("windowed fullscreen covers the panel"));
+		}
+		Window->ReshapeWindow(PanelOrigin, PanelSize);
+		return Finish(FString::Printf(TEXT("windowed fullscreen was %.0fx%.0f at %.0f,%.0f after the DPI change: fitted to the panel"),
+			Size.X, Size.Y, Pos.X, Pos.Y));
+	}
+
+	// Windowed: fit the window, frame included, into the panel's work area
+	// (no taskbar, title bar on screen) and centre it there.
+	if (Window->GetWindowMode() != EWindowMode::Windowed)
+	{
+		return Finish(TEXT("the window mode changed: placement stopped"));
+	}
+	FVector2D WorkOrigin = PanelOrigin;
+	FVector2D WorkSize = PanelSize;
+	FVector2D FrameTopLeft(0.0f, 0.0f);     // frame thickness left and above the client area
+	FVector2D FrameTotal(0.0f, 0.0f);       // left + right, top + bottom
+	const TSharedPtr<FGenericWindow> Native = Window->GetNativeWindow();
+	if (HWND Hwnd = Native.IsValid() ? (HWND)Native->GetOSWindowHandle() : nullptr)
+	{
+		const RECT PanelRect = {P.Origin.X, P.Origin.Y, P.Origin.X + P.Size.X, P.Origin.Y + P.Size.Y};
+		MONITORINFO MI = {};
+		MI.cbSize = sizeof(MI);
+		if (HMONITOR Monitor = ::MonitorFromRect(&PanelRect, MONITOR_DEFAULTTONULL))
+		{
+			if (::GetMonitorInfoW(Monitor, &MI))
+			{
+				WorkOrigin = FVector2D(MI.rcWork.left, MI.rcWork.top);
+				WorkSize = FVector2D(MI.rcWork.right - MI.rcWork.left, MI.rcWork.bottom - MI.rcWork.top);
+			}
+		}
+		RECT WindowRect = {};
+		RECT ClientRect = {};
+		POINT ClientTopLeft = {0, 0};
+		if (::GetWindowRect(Hwnd, &WindowRect) && ::GetClientRect(Hwnd, &ClientRect) && ::ClientToScreen(Hwnd, &ClientTopLeft))
+		{
+			FrameTopLeft = FVector2D(ClientTopLeft.x - WindowRect.left, ClientTopLeft.y - WindowRect.top);
+			FrameTotal = FVector2D((WindowRect.right - WindowRect.left) - ClientRect.right,
+				(WindowRect.bottom - WindowRect.top) - ClientRect.bottom);
+		}
+	}
+	// SWindow positions and sizes are the client area's.
+	const FVector2D Size = Window->GetClientSizeInScreen();
+	const FVector2D MaxSize = FVector2D::Max(WorkSize - FrameTotal, FVector2D(1.0f, 1.0f));
+	const FVector2D NewSize(FMath::Min(Size.X, MaxSize.X), FMath::Min(Size.Y, MaxSize.Y));
+	const FVector2D Outer = NewSize + FrameTotal;
+	const FVector2D NewPos = WorkOrigin + FVector2D::Max((WorkSize - Outer) * 0.5f, FVector2D::ZeroVector) + FrameTopLeft;
 	if (!NewSize.Equals(Size, 0.5f))
 	{
 		Window->ReshapeWindow(NewPos, NewSize);
