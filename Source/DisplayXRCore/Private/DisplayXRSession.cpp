@@ -22,6 +22,7 @@
 #include "Misc/Paths.h"
 #include "HAL/IConsoleManager.h"
 #include "Async/Async.h"
+#include "Misc/App.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogDisplayXRSession, Log, All);
 
@@ -812,7 +813,25 @@ bool FDisplayXRSession::CreateInstanceAndSystem(PFN_xrGetInstanceProcAddr GetPro
 		                      : TEXT("ABSENT - controllers bound through khr/simple_controller only"));
 
 	XrInstanceCreateInfo CreateInfo = {XR_TYPE_INSTANCE_CREATE_INFO};
-	FCStringAnsi::Strncpy(CreateInfo.applicationInfo.applicationName, "DisplayXR Unreal Plugin", XR_MAX_APPLICATION_NAME_SIZE);
+	// The game's own name (#113). The runtime uses it to tell apps apart: it
+	// groups two connections of one app by name (with the process tree or
+	// exe as tie-break), titles a workspace tile with it when the window
+	// has no title, and names an app-share source with it. A fixed name made
+	// every Unreal game the same app. The fixed name is kept as a fallback.
+	{
+		const TCHAR* ProjectName = FApp::GetProjectName();
+		const FTCHARToUTF8 Utf8Name(ProjectName != nullptr && ProjectName[0] != TEXT('\0') ? ProjectName : TEXT("DisplayXR Unreal Plugin"));
+		int32 Len = FMath::Min(Utf8Name.Length(), XR_MAX_APPLICATION_NAME_SIZE - 1);
+		// Cut on a UTF-8 character boundary: back off continuation bytes.
+		while (Len > 0 && Len < Utf8Name.Length() && (static_cast<uint8>(Utf8Name.Get()[Len]) & 0xC0) == 0x80)
+		{
+			--Len;
+		}
+		FMemory::Memcpy(CreateInfo.applicationInfo.applicationName, Utf8Name.Get(), Len);
+		CreateInfo.applicationInfo.applicationName[Len] = '\0';
+	}
+	UE_LOG(LogDisplayXRSession, Log, TEXT("DisplayXR Session: applicationName '%s'"),
+		UTF8_TO_TCHAR(CreateInfo.applicationInfo.applicationName));
 	CreateInfo.applicationInfo.applicationVersion = 1;
 	FCStringAnsi::Strncpy(CreateInfo.applicationInfo.engineName, "Unreal Engine", XR_MAX_ENGINE_NAME_SIZE);
 	CreateInfo.applicationInfo.engineVersion = 5;
