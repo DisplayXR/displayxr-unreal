@@ -28,15 +28,15 @@ The plugin hooks into Unreal's OpenXR pipeline to provide:
 - **Eye-tracked stereo rendering** — Kooima asymmetric frustum projection driven by real-time eye positions from the DisplayXR runtime
 - **Two stereo rig modes** — camera-centric (the camera moves through the scene) or display-centric (the camera is the display plane and the viewer moves around it)
 - **Atlas handoff** — UE's stereo atlas is handed to the OpenXR swapchain each frame, with the window's 2D UI composited into every eye (see [AtlasHandoff](Docs/DisplayXR/AtlasHandoff.md), [UICompositing](Docs/DisplayXR/UICompositing.md))
-- **Editor preview** — a standalone OpenXR session in the editor so you can see stereo output without running PIE (see [EditorPreview](Docs/DisplayXR/EditorPreview.md))
+- **Editor preview** — pressing Play shows the runtime's woven 3D output inside the PIE viewport tab (Windows; see [EditorPreview](Docs/DisplayXR/EditorPreview.md))
 
-One unified session loads the DisplayXR OpenXR runtime directly on every platform; UE's `OpenXR` plugin is **not** a dependency. Platform differences (Windows D3D12, macOS Metal, Android Vulkan) live inside the session and compositor, not in a product-level compile flag. See [Architecture.md](Docs/DisplayXR/Architecture.md) for the full picture.
+One unified session loads the DisplayXR OpenXR runtime directly; UE's `OpenXR` plugin is **not** a dependency. Platform differences (Windows D3D12 today; macOS Metal and Android Vulkan are not done yet) live inside the session and compositor, not in a product-level compile flag. See [Architecture.md](Docs/DisplayXR/Architecture.md) for the full picture.
 
 ## Requirements
 
 - Unreal Engine 5.7 (the plugin declares `"EngineVersion": "5.7.0"`; older engines will refuse to load it without a rebuild). It also builds on UE 5.8: package it with `Scripts\PackagePlugin.bat 5.8`.
 - DisplayXR OpenXR runtime installed (see [displayxr-runtime](https://github.com/DisplayXR/displayxr-runtime))
-- Windows, macOS, or Android target
+- Windows (Win64) target. macOS and Android are not supported yet: the macOS compositor path is a stub and there is no Android session code. `DisplayXR.uplugin` still lists both for that work; see [TODO](Docs/DisplayXR/TODO.md) §4.
 - Windows: UE must run the **D3D12** RHI. On an adapter that only reaches SM5 (for example some Intel UHD iGPUs), UE falls back to D3D11 unless the project also cooks SM5 shaders for D3D12; the plug-in then refuses with a warning and no DisplayXR session starts. Keep `+D3D12TargetedShaderFormats=PCD3D_SM5` under `[/Script/WindowsTargetPlatform.WindowsTargetSettings]` in `Config/DefaultEngine.ini` (it is UE's default) to support such adapters.
 - Visual Studio (Windows) or Xcode (macOS) matching your UE version
 
@@ -93,8 +93,8 @@ In-depth docs live in [Docs/DisplayXR/](Docs/DisplayXR/):
 - [DisplayRigSetup](Docs/DisplayXR/DisplayRigSetup.md) — pawn/camera rig configuration, input, rig modes
 - [UICompositing](Docs/DisplayXR/UICompositing.md) — how 2D UI (UMG/Slate) reaches both eyes at the screen plane
 - [InstancedStereo](Docs/DisplayXR/InstancedStereo.md) — `vr.InstancedStereo` support, the UE 5.7 sky-light capture crash and the plugin's workaround
-- [EditorPreview](Docs/DisplayXR/EditorPreview.md) — current `SceneCapture2D`-based preview
-- [EditorPreviewNative](Docs/DisplayXR/EditorPreviewNative.md) — in-flight plan for native `FDisplayXRDevice` → PIE preview
+- [EditorPreview](Docs/DisplayXR/EditorPreview.md) — woven 3D preview inside the PIE viewport tab (Windows)
+- [EditorPreviewNative](Docs/DisplayXR/EditorPreviewNative.md) — the investigation that led to it (historical)
 - [EyeTracking](Docs/DisplayXR/EyeTracking.md) — `xrLocateViews` → Kooima → per-view projection pipeline
 - [HandTracking](Docs/DisplayXR/HandTracking.md) — Ultraleap / `XR_EXT_hand_tracking` joints as UE's `IHandTracker`; spaces, rig mapping, validation steps
 - [ControllerInput](Docs/DisplayXR/ControllerInput.md) — controllers and styluses from any DisplayXR input provider as Enhanced Input keys, motion-controller sources (incl. a stylus tip) and haptics
@@ -106,4 +106,5 @@ In-depth docs live in [Docs/DisplayXR/](Docs/DisplayXR/):
 ## Related Repositories
 
 - **[DisplayXR/displayxr-runtime](https://github.com/DisplayXR/displayxr-runtime)** — DisplayXR OpenXR runtime. Extensions: `XR_DXR_display_info`, `XR_DXR_win32_window_binding`, `XR_DXR_cocoa_window_binding`.
+- **[DisplayXR/displayxr-unreal-test](https://github.com/DisplayXR/displayxr-unreal-test)** — test project: fetches a pinned plugin release; `SimpleCube` map with camera-rig and display-rig Blueprints.
 - **[DisplayXR/displayxr-unity](https://github.com/DisplayXR/displayxr-unity)** — Unity sibling plugin. Reference implementation for rig patterns and editor preview; both plugins consume `XR_DXR_view_rig` and vendor no view math.

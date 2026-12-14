@@ -50,7 +50,7 @@ For display-centric rigs (the camera is the display plane and the viewer moves a
 
 ## 4. Press Play
 
-Click Play in the editor. The current editor preview uses `SceneCapture2D` → a separate native 3D window (see [EditorPreview.md](./EditorPreview.md); native-XR preview is in-flight, see [EditorPreviewNative.md](./EditorPreviewNative.md)).
+Click Play in the editor. On Windows the PIE viewport tab shows the runtime's woven 3D output (see [EditorPreview.md](./EditorPreview.md)); it needs a runtime with `XR_DXR_display_zones`.
 
 For the most faithful output, launch as a standalone game (**Play > Standalone Game** or build via `Scripts/PackagePlugin.bat`). In game mode the compositor path is fully active and the runtime drives the 3D display directly.
 

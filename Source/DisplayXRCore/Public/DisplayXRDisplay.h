@@ -36,7 +36,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "DisplayXR|Display", meta = (UIMin = "0.1", UIMax = "10.0"))
 	float PerspectiveFactor = 1.0f;
 
-	/** Virtual display height in world units (0=use physical display dimensions). */
+	/** Virtual display height in metres (0=use physical display dimensions). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "DisplayXR|Display", meta = (UIMin = "0.0"))
 	float VirtualDisplayHeight = 0.0f;
 
