@@ -4,6 +4,11 @@ All notable changes to the DisplayXR Unreal plugin are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- **The game's own name reaches the runtime (#113).** `xrCreateInstance` sent the fixed name `DisplayXR Unreal Plugin`, so to the runtime every Unreal game was the same app. It now sends the project name (`FApp::GetProjectName()`, cut to 127 bytes on a UTF-8 character boundary), and keeps the fixed name only when the project name is empty. The runtime uses this name to group two connections of one app (with the process tree or exe as tie-break), as a workspace tile's title when the window has none, and as an app-share source name. The name is logged at start: `DisplayXR Session: applicationName '<name>'`.
+
 ## [0.13.1] - 2026-12-13
 
 ### Fixed
