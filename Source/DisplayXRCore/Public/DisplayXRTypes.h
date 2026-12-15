@@ -55,7 +55,7 @@ struct DISPLAYXRCORE_API FDisplayXRTunables
 	/** Camera-centric only: metersToVirtual follows the convergence distance so
 	 *  depth stays constant (UDisplayXRCamera::bScaleDepthWithConvergence). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "DisplayXR")
-	bool bScaleDepthWithConvergence = false;
+	bool bScaleDepthWithConvergence = true;
 };
 
 /**
