@@ -4,6 +4,11 @@ All notable changes to the DisplayXR Unreal plugin are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- **Scale Depth With Convergence is on by default.** `UDisplayXRCamera::bScaleDepthWithConvergence` (#90) now defaults to on, as in the Unity plug-in, so the camera rig keeps the physical display's depth and head-motion parallax at any convergence distance. This applies to levels saved before this release that left the option at its default: a camera rig with a far convergence distance shows noticeably more depth after updating, and its nominal eye sits higher above the camera (so the view looks down at the true viewing angle). Turn the option off on the `DisplayXRCamera` component to keep the old look. Display rigs (`DisplayXRDisplay`) and rigs at infinite convergence are unaffected. Docs: `Docs/DisplayXR/DisplayRigSetup.md`.
+
 ## [0.13.2] - 2026-12-14
 
 ### Changed
